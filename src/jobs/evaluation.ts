@@ -12,8 +12,13 @@ export type JobEvaluation = {
   evidence: string[];
 };
 
+// The matching score is a recommendation signal, not an automatic application
+// decision. Keep the required threshold at 80, but avoid penalizing a resume
+// for listing many unrelated skills when the role matches its core skills.
+export const APPLY_SCORE_THRESHOLD = 80;
+
 export function decisionForScore(score: number): "apply" | "skip" {
-  return score > 80 ? "apply" : "skip";
+  return score > APPLY_SCORE_THRESHOLD ? "apply" : "skip";
 }
 
 function normalize(value: string) {
@@ -88,14 +93,15 @@ export async function evaluateJobMatch(
     resumeTokens.has(token)
   ).length;
   const keywordCoverage = jobTokens.size ? overlap / jobTokens.size : 0;
+  // A resume often contains a broad skill inventory while a job description
+  // mentions only a few of those skills. Cap the denominator so matching three
+  // or four core skills can still produce a strong score.
+  const coreSkillCount = Math.min(profileSkills.length, 4);
   const skillScore = profileSkills.length
-    ? Math.min(
-        60,
-        Math.round((matchedSkills.length / profileSkills.length) * 60)
-      )
+    ? Math.min(60, Math.round((matchedSkills.length / coreSkillCount) * 60))
     : 0;
   const titleScore =
-    matchedSkills.length > 0 || keywordCoverage >= 0.25 ? 15 : 0;
+    matchedSkills.length > 0 || keywordCoverage >= 0.15 ? 15 : 0;
   const experienceScore = profile.experience.length > 0 ? 10 : 0;
   const locationScore =
     !profile.location ||
@@ -112,7 +118,7 @@ export async function evaluateJobMatch(
   const reason =
     decision === "apply"
       ? `Apply recommended: the resume matches the role strongly (${score}/100) with ${matchedSkills.length} matching skill(s).`
-      : `Skip recommended: the calculated match is ${score}/100, below the required 80-point threshold.`;
+      : `Skip recommended: the calculated match is ${score}/100, at or below the required ${APPLY_SCORE_THRESHOLD}-point threshold.`;
 
   return {
     job,

@@ -19,7 +19,7 @@ export function createEvaluationTools(context: AgentToolContext) {
   return {
     evaluateJobMatch: tool({
       description:
-        "Compare a job description with the saved resume profile using Vectorize retrieval and a deterministic score. Only a score strictly above 80 is eligible for Apply; all other jobs are Skip.",
+        "Compare a job description with the saved resume profile using Vectorize retrieval and a deterministic score. Only a score strictly above 80 is eligible for an Apply recommendation; all other scores are Skip. Never submit an application automatically.",
       inputSchema: evaluateJobSchema,
       execute: async (input) =>
         safeToolExecution(async () => {

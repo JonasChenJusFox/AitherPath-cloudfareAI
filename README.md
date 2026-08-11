@@ -92,7 +92,7 @@ PDF resume
 → Vectorize namespace: resume:google:<subject>
 → searchJobs evaluations
 → deterministic score and evidence
-→ Apply only when score > 80; otherwise Skip
+→ Apply recommendation only when score > 80; otherwise Skip
 ```
 
 Logged-in users can select **Upload resume PDF** in the sidebar. The Worker parses the file, stores the structured profile, and indexes skills, projects, education, and experience. Job searches automatically include evaluations when a profile is available. The score is a recommendation gate only; the assistant never submits an application automatically.
