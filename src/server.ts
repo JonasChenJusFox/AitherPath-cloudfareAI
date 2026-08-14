@@ -180,8 +180,11 @@ export class ChatAgent extends AIChatAgent<Env> {
   chatRecovery = true;
   private gmailCookieHeader = "";
   private memoryOwnerName = "";
+  private week3TablesReady = false;
 
   private ensureWeek3Tables() {
+    if (this.week3TablesReady) return;
+
     this.sql`
       CREATE TABLE IF NOT EXISTS user_preferences (
         id TEXT PRIMARY KEY,
@@ -315,6 +318,57 @@ export class ChatAgent extends AIChatAgent<Env> {
         created_at INTEGER NOT NULL
       )
     `;
+
+    // Durable Object SQLite survives Worker deployments. Some users may have
+    // application tables created by an earlier form-fill implementation, and
+    // CREATE TABLE IF NOT EXISTS does not add columns introduced later. Keep
+    // these migrations additive so existing resume/application data remains
+    // usable across deployments.
+    const runColumns = new Set(
+      this.sql<{ name: string }>`PRAGMA table_info(application_runs)`.map(
+        (column) => column.name
+      )
+    );
+    if (!runColumns.has("workflow_id")) {
+      this.sql`ALTER TABLE application_runs ADD COLUMN workflow_id TEXT`;
+    }
+    if (!runColumns.has("browser_session_id")) {
+      this.sql`ALTER TABLE application_runs ADD COLUMN browser_session_id TEXT`;
+    }
+    if (!runColumns.has("shadow_mode")) {
+      this
+        .sql`ALTER TABLE application_runs ADD COLUMN shadow_mode INTEGER NOT NULL DEFAULT 1`;
+    }
+    if (!runColumns.has("message")) {
+      this.sql`ALTER TABLE application_runs ADD COLUMN message TEXT`;
+    }
+    if (!runColumns.has("approval_token")) {
+      this.sql`ALTER TABLE application_runs ADD COLUMN approval_token TEXT`;
+    }
+    if (!runColumns.has("approval_used")) {
+      this
+        .sql`ALTER TABLE application_runs ADD COLUMN approval_used INTEGER NOT NULL DEFAULT 0`;
+    }
+
+    const pageColumns = new Set(
+      this.sql<{ name: string }>`PRAGMA table_info(application_pages)`.map(
+        (column) => column.name
+      )
+    );
+    if (!pageColumns.has("fingerprint")) {
+      this
+        .sql`ALTER TABLE application_pages ADD COLUMN fingerprint TEXT NOT NULL DEFAULT ''`;
+    }
+    if (!pageColumns.has("result_json")) {
+      this
+        .sql`ALTER TABLE application_pages ADD COLUMN result_json TEXT NOT NULL DEFAULT '{}'`;
+    }
+    if (!pageColumns.has("updated_at")) {
+      this
+        .sql`ALTER TABLE application_pages ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0`;
+    }
+
+    this.week3TablesReady = true;
   }
 
   private applicationRow(runId: string): ApplicationRun | null {
