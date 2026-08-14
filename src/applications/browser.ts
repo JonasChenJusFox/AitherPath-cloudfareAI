@@ -714,11 +714,22 @@ export function detectSubmissionOutcome(signals: {
 }
 
 async function launchOrConnect(env: Env, sessionId?: string) {
-  const { acquire, connect } = await browserRuntime();
+  const { acquire, chromium, endpointURLString } = await browserRuntime();
+  const connectPersistent = (existingSessionId: string) => {
+    const endpoint = new URL(
+      endpointURLString(env.BROWSER, { sessionId: existingSessionId })
+    );
+    // @cloudflare/playwright uses this marker to connectOverCDP() to the
+    // acquired Browser Run session instead of launching another browser. The
+    // connectOverCDP wrapper also enables the persistent/default context, so
+    // disconnecting a Workflow step does not dispose its pages or form state.
+    endpoint.searchParams.set("browser_session", existingSessionId);
+    return chromium.connectOverCDP(endpoint.toString());
+  };
   if (sessionId) {
     try {
       return {
-        browser: await connect(env.BROWSER, { sessionId }),
+        browser: await connectPersistent(sessionId),
         connectedExisting: true
       };
     } catch (error) {
@@ -729,13 +740,12 @@ async function launchOrConnect(env: Env, sessionId?: string) {
       );
     }
   }
-  // Acquire and then connect instead of using launch(). Cloudflare Playwright
-  // treats close() on a connected browser as a disconnect, so each durable
-  // Workflow step can release its exclusive Worker connection without
-  // terminating the Browser Run session or losing the page/context.
+  // Acquire first, then attach through persistent CDP. Plain connect() plus
+  // browser.newContext() creates an incognito context with disposeOnDetach,
+  // which loses the page as soon as this Workflow step disconnects.
   const acquired = await acquire(env.BROWSER, { keep_alive: 600_000 });
   return {
-    browser: await connect(env.BROWSER, { sessionId: acquired.sessionId }),
+    browser: await connectPersistent(acquired.sessionId),
     connectedExisting: false
   };
 }
@@ -966,10 +976,10 @@ export async function processApplicationPage(
       502
     );
   } finally {
-    // This browser was always obtained through connect(), including directly
-    // after acquire(). In Cloudflare Playwright, close() therefore disconnects
-    // only this Worker connection and preserves the Browser Run session,
-    // context, pages, and cookies for the next durable step.
+    // This browser was always attached through persistent connectOverCDP(),
+    // including directly after acquire(). close() therefore disconnects this
+    // Worker while preserving the default context, pages, cookies, and form
+    // state for the next durable Workflow step.
     await browser.close().catch(() => undefined);
   }
 }
