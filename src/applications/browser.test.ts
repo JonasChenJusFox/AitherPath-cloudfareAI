@@ -139,6 +139,38 @@ describe("application browser safety", () => {
     ).toMatchObject({ kind: "submit", locatorHint: "#submit" });
   });
 
+  it("does not treat cookie-consent controls as application navigation", () => {
+    expect(
+      classifyAction([
+        {
+          fieldId: "cookie",
+          tag: "button",
+          label: "Continue without accepting",
+          required: false,
+          locatorHint: "#cookie-continue"
+        },
+        {
+          fieldId: "next",
+          tag: "button",
+          label: "Next",
+          required: false,
+          locatorHint: "#application-next"
+        }
+      ])
+    ).toMatchObject({ kind: "next", locatorHint: "#application-next" });
+    expect(
+      classifyAction([
+        {
+          fieldId: "cookie",
+          tag: "button",
+          label: "Continue without accepting",
+          required: false,
+          locatorHint: "#cookie-continue"
+        }
+      ])
+    ).toMatchObject({ kind: "none" });
+  });
+
   it("keeps field ids stable when the DOM order changes", () => {
     const email = {
       tag: "input" as const,
@@ -384,5 +416,19 @@ describe("human verification detector", () => {
         completedProviders: ["recaptcha"]
       })
     ).toBeNull();
+  });
+
+  it("ignores passive reCAPTCHA legal notices on Lever forms", () => {
+    expect(
+      detectHumanChallenge({
+        bodyText:
+          "Apply for this job. This site is protected by reCAPTCHA and the Google Privacy Policy and Terms of Service apply."
+      })
+    ).toBeNull();
+    expect(
+      detectHumanChallenge({
+        bodyText: "Complete the CAPTCHA to continue."
+      })?.provider
+    ).toBe("generic");
   });
 });

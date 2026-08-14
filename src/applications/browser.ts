@@ -470,6 +470,27 @@ export function waitingFieldFor(
 
 async function inspectHumanChallenge(page: Page) {
   const signals = await page.locator("body").evaluate((body) => {
+    const visible = (element: Element) => {
+      const html = element as HTMLElement;
+      // reCAPTCHA v3/invisible integrations keep a badge or zero-interaction
+      // widget mounted on ordinary forms. Their presence alone is not a
+      // challenge and must not stop the form before fields are filled.
+      if (
+        html.closest(".grecaptcha-badge") ||
+        html.closest('[data-size="invisible"]')
+      ) {
+        return false;
+      }
+      const style = window.getComputedStyle(html);
+      const rect = html.getBoundingClientRect();
+      return (
+        style.visibility !== "hidden" &&
+        style.display !== "none" &&
+        Number(style.opacity || "1") > 0 &&
+        rect.width > 0 &&
+        rect.height > 0
+      );
+    };
     const selectors = [
       ".g-recaptcha",
       ".h-captcha",
@@ -477,20 +498,17 @@ async function inspectHumanChallenge(page: Page) {
       'iframe[src*="recaptcha"]',
       'iframe[src*="hcaptcha"]',
       'iframe[src*="challenges.cloudflare.com"]',
-      'textarea[name="g-recaptcha-response"]',
-      'textarea[name="h-captcha-response"]',
-      'input[name="cf-turnstile-response"]',
       'form[action*="/checkpoint/"]',
       "#challenge-running",
       ".challenge-form",
-      "#cf-chl-widget",
-      "[data-sitekey]"
+      "#cf-chl-widget"
     ];
     return {
       bodyText: (body as HTMLElement).innerText.slice(0, 100_000),
       title: document.title,
       url: window.location.href,
       iframeSources: Array.from(document.querySelectorAll("iframe"))
+        .filter(visible)
         .slice(0, 50)
         .map((iframe) =>
           [
@@ -502,7 +520,7 @@ async function inspectHumanChallenge(page: Page) {
             .join(" ")
         ),
       selectorSignals: selectors.filter((selector) =>
-        document.querySelector(selector)
+        Array.from(document.querySelectorAll(selector)).some(visible)
       ),
       completedProviders: [
         ["recaptcha", 'textarea[name="g-recaptcha-response"]'],
@@ -567,8 +585,12 @@ async function fillLocator(
 export function classifyAction(fields: FormFieldDescriptor[]) {
   const buttons = fields.filter(
     (field) =>
-      field.tag === "button" ||
-      (field.tag === "input" && /^(submit|button)$/i.test(field.type || ""))
+      (field.tag === "button" ||
+        (field.tag === "input" &&
+          /^(submit|button)$/i.test(field.type || ""))) &&
+      !/(?:accept|reject|allow|decline)\s+(?:all\s+)?cookies?|continue\s+without\s+accepting|only\s+necessary|cookie\s+(?:settings|preferences)|dismiss/i.test(
+        fieldLabel(field)
+      )
   );
   const submit = buttons.find((field) =>
     /submit application|apply now|finish application|confirm and submit/i.test(

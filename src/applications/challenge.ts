@@ -108,7 +108,7 @@ export function detectHumanChallenge(
   }
   if (
     !hasCompletedWidget &&
-    /(?:captcha|recaptcha|hcaptcha)|verify\s+(?:that\s+)?you(?:'re|\s+are)?\s+(?:a\s+)?human|prove\s+you(?:'re|\s+are)?\s+(?:a\s+)?human/i.test(
+    /(?:complete|solve|enter|finish)\s+(?:the\s+)?(?:captcha|recaptcha|hcaptcha)|(?:captcha|recaptcha|hcaptcha).{0,80}(?:required|failed|challenge|verification|to\s+continue)|verify\s+(?:that\s+)?you(?:'re|\s+are)?\s+(?:a\s+)?human|prove\s+you(?:'re|\s+are)?\s+(?:a\s+)?human/i.test(
       visible
     )
   ) {
