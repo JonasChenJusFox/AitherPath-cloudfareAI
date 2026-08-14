@@ -1,6 +1,11 @@
 import type { PendingActionService } from "./pendingActions";
 import type { ScheduleMeetingWorkflowParams } from "../workflows/scheduleMeeting";
 import type { ResumeProfile } from "../resume/types";
+import type {
+  ApplicationPageResult,
+  ApplicationRun,
+  FormFillWorkflowParams
+} from "../applications/types";
 
 export type ToolErrorCode =
   | "CONFIGURATION_ERROR"
@@ -47,6 +52,24 @@ export type AgentToolContext = {
   startMeetingWorkflow?: (
     params: ScheduleMeetingWorkflowParams
   ) => Promise<string>;
+  startApplicationWorkflow?: (
+    params: FormFillWorkflowParams
+  ) => Promise<{ runId: string; workflowId: string }>;
+  getApplicationStatus?: (runId: string) => Promise<{
+    run: ApplicationRun;
+    pages: ApplicationPageResult[];
+    approvalToken?: string;
+  } | null>;
+  answerApplication?: (
+    runId: string,
+    answers: Record<string, string>
+  ) => Promise<unknown>;
+  approveApplication?: (
+    runId: string,
+    approvalToken: string,
+    approved: boolean
+  ) => Promise<unknown>;
+  cancelApplication?: (runId: string) => Promise<unknown>;
   pendingActions: PendingActionService;
 };
 

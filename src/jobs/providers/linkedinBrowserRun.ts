@@ -5,10 +5,44 @@ async function browserRuntime() {
   return import("@cloudflare/playwright");
 }
 
-type BrowserTarget = {
+export type BrowserTarget = {
   url?: string;
   devtoolsFrontendUrl?: string;
 };
+
+function normalizedBrowserTargetUrl(value: string) {
+  const url = new URL(value);
+  return `${url.origin}${url.pathname}`;
+}
+
+/**
+ * Select the exact ATS tab that belongs to an application run. Falling back
+ * to an arbitrary tab would risk exposing or controlling a different site in
+ * the same Browser Run session, so ambiguous matches fail closed.
+ */
+export function selectBrowserRunTarget(
+  targets: BrowserTarget[],
+  preferredUrl: string,
+  expectedOrigin: string
+) {
+  const candidates = targets.filter((item) => {
+    if (!item.devtoolsFrontendUrl || !item.url) return false;
+    try {
+      return new URL(item.url).origin === expectedOrigin;
+    } catch {
+      return false;
+    }
+  });
+  const preferredCandidates = candidates.filter(
+    (item) =>
+      item.url &&
+      normalizedBrowserTargetUrl(item.url) ===
+        normalizedBrowserTargetUrl(preferredUrl)
+  );
+  if (preferredCandidates.length === 1) return preferredCandidates[0];
+  if (candidates.length === 1) return candidates[0];
+  return undefined;
+}
 
 function browserApiConfig(env: Env) {
   const accountId = env.CLOUDFLARE_ACCOUNT_ID?.trim();
@@ -181,6 +215,36 @@ export async function getLinkedInBrowserSessionStatus(
     authenticated: false,
     url: target?.url || null,
     liveViewUrl: target?.devtoolsFrontendUrl || null
+  };
+}
+
+/**
+ * Return a fresh, short-lived Live View URL for an existing Browser Run
+ * session. The API token stays server-side; callers may expose only the
+ * returned DevTools frontend URL after authorizing the owning user.
+ */
+export async function getBrowserRunSessionView(
+  env: Env,
+  sessionId: string,
+  preferredUrl: string,
+  expectedOrigin: string
+) {
+  const targets = await browserApi<BrowserTarget[]>(
+    env,
+    `/browser/${encodeURIComponent(sessionId)}/json/list?liveViewUrlExpiresInMs=3600000`
+  );
+  const target = selectBrowserRunTarget(targets, preferredUrl, expectedOrigin);
+  if (!target?.devtoolsFrontendUrl) {
+    throw new ApiError(
+      "JOB_SEARCH_ERROR",
+      "The Browser Run session has no unambiguous application page on the expected ATS origin.",
+      409
+    );
+  }
+  return {
+    sessionId,
+    url: target.url || null,
+    liveViewUrl: target.devtoolsFrontendUrl
   };
 }
 

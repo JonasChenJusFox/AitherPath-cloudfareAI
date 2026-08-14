@@ -7,6 +7,7 @@ export type ApiErrorCode =
   | "WEATHER_API_ERROR"
   | "CALENDAR_API_ERROR"
   | "CONTACTS_API_ERROR"
+  | "APPLICATION_ERROR"
   | "STORAGE_ERROR"
   | "INTERNAL_ERROR";
 

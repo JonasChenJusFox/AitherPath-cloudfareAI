@@ -9,3 +9,5 @@ LINKEDIN_BROWSER_SEARCH_URL=http://127.0.0.1:3001
 LINKEDIN_BROWSER_API_TOKEN=your_browser_service_token
 CLOUDFLARE_ACCOUNT_ID=your_cloudflare_account_id
 BROWSER_RUN_API_TOKEN=your_browser_rendering_edit_token
+# RESUME_FILES is an R2 binding configured in wrangler.jsonc, not a secret.
+# Create its bucket once with: npx wrangler r2 bucket create aitherpath-resumes

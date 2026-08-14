@@ -33,7 +33,18 @@ const resumeResponseSchema = {
   properties: {
     name: nullableString,
     email: nullableString,
+    phone: nullableString,
     location: nullableString,
+    links: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        linkedin: nullableString,
+        github: nullableString,
+        portfolio: nullableString
+      },
+      required: ["linkedin", "github", "portfolio"]
+    },
     summary: nullableString,
     skills: {
       type: "array",
@@ -94,7 +105,9 @@ const resumeResponseSchema = {
   required: [
     "name",
     "email",
+    "phone",
     "location",
+    "links",
     "summary",
     "skills",
     "projects",
@@ -157,6 +170,7 @@ function normalizeModelProfile(value: unknown) {
     emailCandidate && z.email().safeParse(emailCandidate).success
       ? emailCandidate
       : undefined;
+  const rawLinks = asRecord(raw.links);
 
   const skills = Array.isArray(raw.skills)
     ? raw.skills
@@ -231,7 +245,15 @@ function normalizeModelProfile(value: unknown) {
   return normalizeResumeProfile({
     name: optionalValue(raw.name),
     email,
+    phone: optionalValue(raw.phone),
     location: optionalValue(raw.location),
+    links: rawLinks
+      ? {
+          linkedin: optionalValue(rawLinks.linkedin),
+          github: optionalValue(rawLinks.github),
+          portfolio: optionalValue(rawLinks.portfolio)
+        }
+      : undefined,
     summary: optionalValue(raw.summary),
     skills,
     projects,
@@ -295,7 +317,7 @@ export async function parseResumeText(env: Env, request: unknown) {
     {
       role: "system",
       content:
-        "Extract only information explicitly present in the resume. Do not invent dates, technologies, employers, or contact details. Return null for missing scalar values, empty arrays for missing lists, and omit incomplete project or experience records by returning an empty list entry only when the record is supported by the document."
+        "Extract only information explicitly present in the resume. Include phone and LinkedIn, GitHub, or portfolio links when explicitly present. Do not invent dates, technologies, employers, or contact details. Return null for missing scalar values, empty arrays for missing lists, and omit incomplete project or experience records by returning an empty list entry only when the record is supported by the document."
     },
     {
       role: "user",

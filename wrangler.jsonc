@@ -24,11 +24,23 @@
       "remote": true
     }
   ],
+  "r2_buckets": [
+    {
+      "binding": "RESUME_FILES",
+      "bucket_name": "aitherpath-resumes",
+      "remote": true
+    }
+  ],
   "workflows": [
     {
       "name": "schedule-meeting-workflow",
       "binding": "SCHEDULE_MEETING_WORKFLOW",
       "class_name": "ScheduleMeetingWorkflow"
+    },
+    {
+      "name": "form-fill-workflow",
+      "binding": "FORM_FILL_WORKFLOW",
+      "class_name": "FormFillWorkflow"
     }
   ],
   "assets": {

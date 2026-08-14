@@ -6,6 +6,7 @@ import {
 import { AIChatAgent, type OnChatMessageOptions } from "@cloudflare/ai-chat";
 import { handleGoogleRoutes } from "./auth/googleRoutes";
 import { handleWeek3Routes } from "./routes/week3";
+import { handleApplicationRoutes } from "./routes/applications";
 import {
   getGoogleIdentity,
   getGoogleOAuthConfig,
@@ -51,7 +52,24 @@ import { extractTimeZone } from "./agent/time";
 import { indexMemory, retrieveRelevantMemories } from "./agent/memoryRag";
 import { indexResumeProfile } from "./resume/rag";
 import type { ResumeProfile } from "./resume/types";
-import { parseResumeText, ResumeParseError } from "./agent/tools/resume";
+import { buildApplicantProfile } from "./applications/profile";
+import {
+  processApplicationPage,
+  releaseApplicationBrowserSession
+} from "./applications/browser";
+import type {
+  ApplicationPageResult,
+  ApplicationRun,
+  ApplicationStatus,
+  FormFillWorkflowParams
+} from "./applications/types";
+import { APPLY_SCORE_THRESHOLD } from "./jobs/evaluation";
+import { renderApplicationDemoPage } from "./applications/demoPage";
+import {
+  normalizeFileData,
+  parseResumeText,
+  ResumeParseError
+} from "./agent/tools/resume";
 import type { ScheduleMeetingWorkflowParams } from "./workflows/scheduleMeeting";
 import {
   createCalendarEvent,
@@ -62,6 +80,7 @@ import {
 import { searchContacts } from "./google/contacts";
 import { sendGmailMessage } from "./google/gmail";
 import {
+  getBrowserRunSessionView,
   getLinkedInBrowserSessionStatus,
   listLinkedInBrowserSessions,
   startLinkedInBrowserSession
@@ -230,6 +249,929 @@ export class ChatAgent extends AIChatAgent<Env> {
         updated_at INTEGER NOT NULL
       )
     `;
+
+    this.sql`
+      CREATE TABLE IF NOT EXISTS resume_files (
+        id TEXT PRIMARY KEY,
+        object_key TEXT NOT NULL,
+        file_name TEXT NOT NULL,
+        media_type TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      )
+    `;
+
+    this.sql`
+      CREATE TABLE IF NOT EXISTS application_runs (
+        run_id TEXT PRIMARY KEY,
+        workflow_id TEXT,
+        user_id TEXT NOT NULL,
+        job_url TEXT NOT NULL,
+        job_title TEXT NOT NULL,
+        company TEXT NOT NULL,
+        match_score INTEGER NOT NULL,
+        ats TEXT NOT NULL,
+        status TEXT NOT NULL,
+        current_page INTEGER NOT NULL,
+        browser_session_id TEXT,
+        shadow_mode INTEGER NOT NULL,
+        message TEXT,
+        approval_token TEXT,
+        approval_used INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      )
+    `;
+
+    this.sql`
+      CREATE TABLE IF NOT EXISTS application_pages (
+        run_id TEXT NOT NULL,
+        page_index INTEGER NOT NULL,
+        url TEXT NOT NULL,
+        title TEXT NOT NULL,
+        fingerprint TEXT NOT NULL,
+        result_json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (run_id, page_index)
+      )
+    `;
+
+    this.sql`
+      CREATE TABLE IF NOT EXISTS application_answers (
+        run_id TEXT NOT NULL,
+        field_id TEXT NOT NULL,
+        value TEXT NOT NULL,
+        reusable INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (run_id, field_id)
+      )
+    `;
+
+    this.sql`
+      CREATE TABLE IF NOT EXISTS application_events (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        event_type TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      )
+    `;
+  }
+
+  private applicationRow(runId: string): ApplicationRun | null {
+    this.ensureWeek3Tables();
+    const row = this.sql<{
+      run_id: string;
+      workflow_id: string | null;
+      user_id: string;
+      job_url: string;
+      job_title: string;
+      company: string;
+      match_score: number;
+      ats: "greenhouse" | "lever" | "generic";
+      status: ApplicationStatus;
+      current_page: number;
+      browser_session_id: string | null;
+      message: string | null;
+      created_at: number;
+      updated_at: number;
+    }>`SELECT * FROM application_runs WHERE run_id = ${runId} LIMIT 1`[0];
+    const validStatuses = new Set<ApplicationStatus>([
+      "created",
+      "running",
+      "waiting_for_answer",
+      "waiting_for_takeover",
+      "waiting_for_retry",
+      "waiting_for_approval",
+      "ready_for_review",
+      "submitted",
+      "blocked",
+      "failed",
+      "cancelled"
+    ]);
+    const validAts = new Set(["greenhouse", "lever", "generic"]);
+    if (row && (!validStatuses.has(row.status) || !validAts.has(row.ats))) {
+      return null;
+    }
+    return row
+      ? {
+          runId: row.run_id,
+          workflowId: row.workflow_id || undefined,
+          userId: row.user_id,
+          jobUrl: row.job_url,
+          jobTitle: row.job_title,
+          company: row.company,
+          matchScore: row.match_score,
+          ats: row.ats,
+          status: row.status,
+          currentPage: row.current_page,
+          browserSessionId: row.browser_session_id || undefined,
+          shadowMode: true,
+          message: row.message || undefined,
+          createdAt: row.created_at,
+          updatedAt: row.updated_at
+        }
+      : null;
+  }
+
+  private applicationDetail(runId: string) {
+    const run = this.applicationRow(runId);
+    if (!run) return null;
+    const pages = this.sql<{ result_json: string }>`
+      SELECT result_json FROM application_pages
+      WHERE run_id = ${runId} ORDER BY page_index ASC
+    `.flatMap((row) => {
+      try {
+        return [
+          this.redactApplicationPage(
+            JSON.parse(row.result_json) as ApplicationPageResult
+          )
+        ];
+      } catch {
+        return [];
+      }
+    });
+    const approval =
+      run.status === "waiting_for_approval"
+        ? this.sql<{ approval_token: string | null }>`
+            SELECT approval_token FROM application_runs
+            WHERE run_id = ${runId} LIMIT 1
+          `[0]?.approval_token || undefined
+        : undefined;
+    const interruptRow = this.sql<{
+      id: string;
+      event_type: string;
+      payload_json: string;
+      created_at: number;
+    }>`
+      SELECT id, event_type, payload_json, created_at
+      FROM application_events
+      WHERE run_id = ${runId} AND event_type LIKE ${"interrupt:%"}
+      ORDER BY created_at DESC, rowid DESC LIMIT 1
+    `[0];
+    let interrupt:
+      | {
+          interruptId: string;
+          kind: string;
+          status: ApplicationStatus;
+          payload: Record<string, unknown>;
+          createdAt: number;
+        }
+      | undefined;
+    if (interruptRow) {
+      try {
+        const kind = interruptRow.event_type.slice("interrupt:".length);
+        interrupt = {
+          interruptId: interruptRow.id,
+          kind,
+          status: run.status,
+          payload: this.sanitizeApplicationInterruptPayload(
+            kind,
+            JSON.parse(interruptRow.payload_json) as Record<string, unknown>
+          ),
+          createdAt: interruptRow.created_at
+        };
+      } catch {
+        interrupt = undefined;
+      }
+    }
+    // The browser session is an internal capability, not application UI data.
+    // Keep it server-side so a compromised authenticated client cannot attach
+    // to or disclose the Browser Run session. The Durable Object name already
+    // enforces ownership, so the stored user ID is likewise unnecessary here.
+    const {
+      browserSessionId: _browserSessionId,
+      userId: _userId,
+      jobUrl: _jobUrl,
+      ...publicRun
+    } = run;
+    return { run: publicRun, pages, approvalToken: approval, interrupt };
+  }
+
+  /** Never expose applicant values, session IDs, or provider diagnostics. */
+  private redactApplicationPage(
+    result: ApplicationPageResult & { browserSessionId?: string }
+  ) {
+    const { browserSessionId: _browserSessionId, ...publicResult } = result;
+    return {
+      ...publicResult,
+      url: this.safeApplicationUrl(result.url),
+      fields: result.fields.map((field) => {
+        const { currentValue: _currentValue, ...descriptor } = field.descriptor;
+        const { value: _value, ...safeField } = field;
+        return { ...safeField, descriptor };
+      }),
+      errors: result.errors.map(() => "A form field could not be processed.")
+    } as ApplicationPageResult;
+  }
+
+  /** Strip credentials, query parameters, and fragments from ATS audit URLs. */
+  private safeApplicationUrl(value: string) {
+    try {
+      const url = new URL(value);
+      url.username = "";
+      url.password = "";
+      url.search = "";
+      url.hash = "";
+      return url.toString();
+    } catch {
+      return "";
+    }
+  }
+
+  private sanitizeApplicationInterruptPayload(
+    kind: string,
+    payload: Record<string, unknown>
+  ) {
+    const pageIndex =
+      typeof payload.pageIndex === "number" ? payload.pageIndex : undefined;
+    const waitingFields = Array.isArray(payload.waitingFields)
+      ? payload.waitingFields.slice(0, 50).flatMap((candidate) => {
+          if (!candidate || typeof candidate !== "object") return [];
+          const field = candidate as Record<string, unknown>;
+          if (typeof field.fieldId !== "string") return [];
+          return [
+            {
+              fieldId: field.fieldId.slice(0, 200),
+              label:
+                typeof field.label === "string"
+                  ? field.label.slice(0, 500)
+                  : "Application question",
+              reason:
+                typeof field.reason === "string"
+                  ? field.reason.slice(0, 500)
+                  : undefined,
+              inputType:
+                typeof field.inputType === "string"
+                  ? field.inputType.slice(0, 40)
+                  : undefined,
+              options: Array.isArray(field.options)
+                ? field.options
+                    .filter(
+                      (option): option is string => typeof option === "string"
+                    )
+                    .slice(0, 100)
+                    .map((option) => option.slice(0, 300))
+                : undefined,
+              required: field.required === true
+            }
+          ];
+        })
+      : undefined;
+    if (kind === "questions" || kind === "human_verification") {
+      return {
+        pageIndex,
+        reason:
+          typeof payload.reason === "string"
+            ? payload.reason.slice(0, 500)
+            : undefined,
+        waitingFields
+      };
+    }
+    if (kind === "retry") {
+      return {
+        pageIndex,
+        phase:
+          payload.phase === "observe_and_fill" || payload.phase === "next_click"
+            ? payload.phase
+            : undefined,
+        mayHaveActed: payload.mayHaveActed === true
+      };
+    }
+    if (kind === "final_approval") {
+      const action =
+        payload.action && typeof payload.action === "object"
+          ? (payload.action as Record<string, unknown>)
+          : undefined;
+      return {
+        pageIndex,
+        action: action
+          ? {
+              kind: action.kind === "submit" ? "submit" : undefined,
+              label:
+                typeof action.label === "string"
+                  ? action.label.slice(0, 300)
+                  : undefined
+            }
+          : undefined
+      };
+    }
+    return {};
+  }
+
+  private applicationList() {
+    this.ensureWeek3Tables();
+    const terminalStatuses: ApplicationStatus[] = [
+      "ready_for_review",
+      "submitted",
+      "failed",
+      "blocked",
+      "cancelled"
+    ];
+    const rows = this.sql<{ run_id: string }>`
+      SELECT run_id FROM application_runs
+      WHERE status NOT IN (${terminalStatuses[0]}, ${terminalStatuses[1]}, ${terminalStatuses[2]}, ${terminalStatuses[3]}, ${terminalStatuses[4]})
+      ORDER BY updated_at DESC LIMIT 10
+    `;
+    return rows.flatMap((row) => {
+      const detail = this.applicationDetail(row.run_id);
+      return detail ? [detail] : [];
+    });
+  }
+
+  private recordApplicationEvent(
+    runId: string,
+    eventType: string,
+    payload: Record<string, unknown> = {},
+    id = crypto.randomUUID()
+  ) {
+    this.ensureWeek3Tables();
+    this.sql`
+      INSERT OR IGNORE INTO application_events (
+        id, run_id, event_type, payload_json, created_at
+      ) VALUES (
+        ${id}, ${runId}, ${eventType}, ${JSON.stringify(payload)}, ${Date.now()}
+      )
+    `;
+    return id;
+  }
+
+  private latestApplicationInterrupt(runId: string) {
+    return this.applicationDetail(runId)?.interrupt;
+  }
+
+  private validateApplicationInterrupt(
+    runId: string,
+    interruptId: unknown,
+    expectedStatus:
+      | "waiting_for_answer"
+      | "waiting_for_takeover"
+      | "waiting_for_retry"
+      | "waiting_for_approval"
+  ): {
+    run: ApplicationRun;
+    workflowId: string;
+    current: NonNullable<ReturnType<ChatAgent["latestApplicationInterrupt"]>>;
+  } {
+    const run = this.applicationRow(runId);
+    if (!run?.workflowId) {
+      throw new ApiError(
+        "VALIDATION_ERROR",
+        "Application run was not found.",
+        404
+      );
+    }
+    if (run.status !== expectedStatus) {
+      throw new ApiError(
+        "VALIDATION_ERROR",
+        `The application is not currently ${expectedStatus.replaceAll("_", " ")}.`,
+        409
+      );
+    }
+    const current = this.latestApplicationInterrupt(runId);
+    const expectedKind: Record<
+      | "waiting_for_answer"
+      | "waiting_for_takeover"
+      | "waiting_for_retry"
+      | "waiting_for_approval",
+      string
+    > = {
+      waiting_for_answer: "questions",
+      waiting_for_takeover: "human_verification",
+      waiting_for_retry: "retry",
+      waiting_for_approval: "final_approval"
+    };
+    if (!current || current.kind !== expectedKind[expectedStatus]) {
+      throw new ApiError(
+        "VALIDATION_ERROR",
+        "The current application checkpoint is unavailable. Refresh the task before continuing.",
+        409
+      );
+    }
+    if (
+      typeof interruptId !== "string" ||
+      interruptId !== current.interruptId
+    ) {
+      throw new ApiError(
+        "VALIDATION_ERROR",
+        "This application prompt is stale. Refresh and respond to the current prompt.",
+        409
+      );
+    }
+    return { run, workflowId: run.workflowId, current };
+  }
+
+  private async createApplicationRun(request: Request) {
+    const input = (await request.json()) as {
+      jobUrl?: string;
+      jobTitle?: string;
+      company?: string;
+      matchScore?: number;
+      demo?: boolean;
+    };
+    let jobHost = "";
+    try {
+      jobHost = input.jobUrl
+        ? new URL(input.jobUrl).hostname.toLowerCase()
+        : "";
+    } catch {
+      jobHost = "";
+    }
+    const demoUrl = "https://workinghelper.com/demo/application-form";
+    const isDemo = input.demo === true && input.jobUrl === demoUrl;
+    if (
+      !input.jobUrl ||
+      !input.jobUrl.startsWith("https://") ||
+      (!isDemo &&
+        !(
+          jobHost === "greenhouse.io" ||
+          jobHost.endsWith(".greenhouse.io") ||
+          jobHost === "lever.co" ||
+          jobHost.endsWith(".lever.co")
+        ))
+    ) {
+      throw new ApiError(
+        "VALIDATION_ERROR",
+        "A Greenhouse or Lever HTTPS application URL is required.",
+        400
+      );
+    }
+    if (!input.jobTitle?.trim() || !input.company?.trim()) {
+      throw new ApiError(
+        "VALIDATION_ERROR",
+        "Job title and company are required.",
+        400
+      );
+    }
+    const matchScore = Number(input.matchScore);
+    if (
+      !Number.isInteger(matchScore) ||
+      matchScore < 0 ||
+      matchScore > 100 ||
+      matchScore <= APPLY_SCORE_THRESHOLD
+    ) {
+      throw new ApiError(
+        "VALIDATION_ERROR",
+        `The saved job evaluation must be strictly above ${APPLY_SCORE_THRESHOLD} before form filling starts.`,
+        409
+      );
+    }
+    if (!isDemo && !this.getResumeProfileLocal()) {
+      throw new ApiError(
+        "VALIDATION_ERROR",
+        "Upload and save a resume before starting an application.",
+        409
+      );
+    }
+    const runId = crypto.randomUUID();
+    const now = Date.now();
+    const params: FormFillWorkflowParams = {
+      runId,
+      // The public route already selected the per-Google-subject Durable
+      // Object. Persist only that opaque owner key, never an email address.
+      userId: this.name.replace(/^resume:/, ""),
+      ownerName: this.name.replace(/^resume:/, ""),
+      jobUrl: input.jobUrl,
+      jobTitle: input.jobTitle.trim(),
+      company: input.company.trim(),
+      matchScore
+    };
+    await this.startApplicationWorkflow(params, now);
+    return this.applicationDetail(runId);
+  }
+
+  private createDemoApplicationRun() {
+    return this.createApplicationRun(
+      new Request("https://workinghelper.com/internal/applications", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          demo: true,
+          jobUrl: "https://workinghelper.com/demo/application-form",
+          jobTitle: "Blocked-application takeover lab",
+          company: "AitherPath Demo",
+          matchScore: 100
+        })
+      })
+    );
+  }
+
+  async startApplicationWorkflow(
+    params: FormFillWorkflowParams,
+    createdAt = Date.now()
+  ) {
+    this.ensureWeek3Tables();
+    if (
+      !Number.isInteger(params.matchScore) ||
+      params.matchScore < 0 ||
+      params.matchScore > 100 ||
+      params.matchScore <= APPLY_SCORE_THRESHOLD
+    ) {
+      throw new Error(
+        `Match score must be strictly above ${APPLY_SCORE_THRESHOLD}.`
+      );
+    }
+    const isDemo =
+      params.jobUrl === "https://workinghelper.com/demo/application-form" &&
+      params.company === "AitherPath Demo";
+    if (!isDemo && !this.getResumeProfileLocal()) {
+      throw new Error(
+        "Upload and save a resume before starting an application."
+      );
+    }
+    const existing = this.applicationRow(params.runId);
+    if (existing?.workflowId) {
+      return { runId: existing.runId, workflowId: existing.workflowId };
+    }
+    if (existing) {
+      throw new Error(
+        "This application run already exists but has no durable workflow. Start a new draft."
+      );
+    }
+    this.sql`
+      INSERT INTO application_runs (
+        run_id, user_id, job_url, job_title, company, match_score, ats,
+        status, current_page, shadow_mode, workflow_id, created_at, updated_at
+      ) VALUES (
+        ${params.runId}, ${params.userId}, ${params.jobUrl}, ${params.jobTitle},
+        ${params.company}, ${params.matchScore}, ${"generic"}, ${"created"},
+        ${0}, ${1}, ${params.runId}, ${createdAt}, ${createdAt}
+      )
+    `;
+    // Use the application run ID as the durable workflow instance ID and
+    // persist it before starting the workflow. Workflows can invoke Agent RPC
+    // callbacks immediately, so assigning the ID up front prevents the first
+    // checkpoint from racing the post-start UPDATE below.
+    const workflowId = params.runId;
+    try {
+      const startedWorkflowId = await this.runWorkflow(
+        "FORM_FILL_WORKFLOW",
+        params,
+        {
+          id: workflowId,
+          metadata: {
+            runId: params.runId,
+            userId: params.userId,
+            ownerName: params.ownerName
+          }
+        }
+      );
+      if (startedWorkflowId !== workflowId) {
+        throw new Error("The application workflow returned an unexpected ID.");
+      }
+    } catch (error) {
+      // workflow.create() may have accepted the deterministic instance before
+      // a later tracking write failed. Best-effort termination prevents that
+      // orphan from continuing after this run is marked failed.
+      await this.terminateWorkflow(workflowId).catch(() => undefined);
+      this.sql`
+        UPDATE application_runs SET
+          status = ${"failed"},
+          workflow_id = ${null},
+          message = ${"The durable application workflow could not start. Retry from the application control."},
+          updated_at = ${Date.now()}
+        WHERE run_id = ${params.runId}
+      `;
+      throw error;
+    }
+    return { runId: params.runId, workflowId };
+  }
+
+  private async startSharedApplicationWorkflow(params: FormFillWorkflowParams) {
+    const agent = this.env.ChatAgent.get(
+      this.env.ChatAgent.idFromName(`resume:${params.ownerName}`)
+    );
+    const response = await agent.fetch(
+      new Request("https://workinghelper.com/internal/applications", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-WorkingHelper-Internal": "applications"
+        },
+        body: JSON.stringify(params)
+      })
+    );
+    const payload = await response.json<{
+      data?: { run?: ApplicationRun };
+      error?: { message?: string };
+    }>();
+    if (!response.ok || !payload.data?.run?.workflowId) {
+      throw new Error(
+        payload.error?.message || "Application Workflow could not be started."
+      );
+    }
+    return {
+      runId: payload.data.run.runId,
+      workflowId: payload.data.run.workflowId
+    };
+  }
+
+  private async sharedApplicationRequest<T>(
+    runId: string,
+    action?: "answers" | "approve" | "cancel",
+    body?: unknown
+  ) {
+    const ownerName = this.resumeOwnerName();
+    const agent = this.env.ChatAgent.get(
+      this.env.ChatAgent.idFromName(`resume:${ownerName}`)
+    );
+    let requestBody = body;
+    if (action === "answers" || action === "approve") {
+      const statusResponse = await agent.fetch(
+        new Request(
+          `https://workinghelper.com/internal/applications/${encodeURIComponent(runId)}`,
+          {
+            headers: { "X-WorkingHelper-Internal": "applications" }
+          }
+        )
+      );
+      const statusPayload = await statusResponse.json<{
+        data?: { interrupt?: { interruptId?: string } };
+      }>();
+      const interruptId = statusPayload.data?.interrupt?.interruptId;
+      if (!statusResponse.ok || !interruptId) {
+        throw new Error(
+          "The current application checkpoint is unavailable. Refresh its status before continuing."
+        );
+      }
+      requestBody = {
+        ...(body && typeof body === "object"
+          ? (body as Record<string, unknown>)
+          : {}),
+        interruptId
+      };
+    }
+    const response = await agent.fetch(
+      new Request(
+        `https://workinghelper.com/internal/applications/${encodeURIComponent(runId)}${
+          action ? `/${action}` : ""
+        }`,
+        {
+          method: action ? "POST" : "GET",
+          headers: {
+            "Content-Type": "application/json",
+            "X-WorkingHelper-Internal": "applications"
+          },
+          body: action ? JSON.stringify(requestBody || {}) : undefined
+        }
+      )
+    );
+    const payload = await response.json<{
+      data?: T;
+      error?: { message?: string };
+    }>();
+    if (!response.ok || !payload.data) {
+      throw new Error(payload.error?.message || "Application request failed.");
+    }
+    return payload.data;
+  }
+
+  private async answerApplication(runId: string, request: Request) {
+    const input = (await request.json()) as {
+      answers?: Record<string, string>;
+      interruptId?: string;
+    };
+    const { workflowId, current } = this.validateApplicationInterrupt(
+      runId,
+      input.interruptId,
+      "waiting_for_answer"
+    );
+    const answers: Record<string, string> = {};
+    for (const [rawFieldId, rawValue] of Object.entries(input.answers || {})) {
+      if (typeof rawValue !== "string") continue;
+      const fieldId = rawFieldId.trim();
+      const value = rawValue.trim();
+      if (fieldId && value) answers[fieldId] = value;
+    }
+    if (Object.keys(answers).length === 0) {
+      throw new ApiError(
+        "VALIDATION_ERROR",
+        "At least one answer is required.",
+        400
+      );
+    }
+    if (
+      Object.keys(answers).length > 50 ||
+      Object.entries(answers).some(
+        ([fieldId, value]) => fieldId.length > 200 || value.length > 5000
+      )
+    ) {
+      throw new ApiError(
+        "VALIDATION_ERROR",
+        "Application answers exceed the allowed size.",
+        400
+      );
+    }
+    const allowedFieldIds = new Set(
+      Array.isArray(current?.payload?.waitingFields)
+        ? (current.payload.waitingFields as Array<{ fieldId?: unknown }>)
+            .map((field) => field.fieldId)
+            .filter((fieldId): fieldId is string => typeof fieldId === "string")
+        : []
+    );
+    if (allowedFieldIds.size === 0) {
+      throw new ApiError(
+        "VALIDATION_ERROR",
+        "The current application question list is unavailable. Refresh before answering.",
+        409
+      );
+    }
+    if (Object.keys(answers).some((fieldId) => !allowedFieldIds.has(fieldId))) {
+      throw new ApiError(
+        "VALIDATION_ERROR",
+        "One or more answers do not belong to the current application page.",
+        409
+      );
+    }
+    await this.sendWorkflowEvent("FORM_FILL_WORKFLOW", workflowId, {
+      type: `application-answer-${runId}-${current.interruptId}`,
+      payload: {
+        answers,
+        interruptId: current.interruptId
+      }
+    });
+    this.recordApplicationEvent(runId, "user:answered", {
+      interruptId: current.interruptId,
+      fieldIds: Object.keys(answers)
+    });
+    return { accepted: true, runId };
+  }
+
+  private async approveApplication(runId: string, request: Request) {
+    const input = (await request.json()) as {
+      approved?: boolean;
+      approvalToken?: string;
+      interruptId?: string;
+    };
+    const { workflowId, current } = this.validateApplicationInterrupt(
+      runId,
+      input.interruptId,
+      "waiting_for_approval"
+    );
+    const approval = this.sql<{
+      approval_token: string;
+      approval_used: number;
+    }>`
+      SELECT approval_token, approval_used FROM application_runs
+      WHERE run_id = ${runId} LIMIT 1
+    `[0];
+    if (
+      !approval?.approval_token ||
+      approval.approval_used ||
+      input.approvalToken !== approval.approval_token
+    ) {
+      throw new ApiError(
+        "VALIDATION_ERROR",
+        "The submission approval token is invalid or already used.",
+        409
+      );
+    }
+    this.sql`
+      UPDATE application_runs SET approval_used = ${1}, updated_at = ${Date.now()}
+      WHERE run_id = ${runId} AND approval_used = ${0}
+    `;
+    try {
+      await this.sendWorkflowEvent("FORM_FILL_WORKFLOW", workflowId, {
+        type: `application-approval-${runId}-${current.interruptId}`,
+        payload: {
+          approved: Boolean(input.approved),
+          approvalToken: input.approvalToken,
+          interruptId: current.interruptId
+        }
+      });
+    } catch (error) {
+      this.sql`
+        UPDATE application_runs SET approval_used = ${0}, updated_at = ${Date.now()}
+        WHERE run_id = ${runId}
+      `;
+      throw error;
+    }
+    this.recordApplicationEvent(runId, "user:approval", {
+      interruptId: current.interruptId,
+      approved: Boolean(input.approved)
+    });
+    return { accepted: true, approved: Boolean(input.approved) };
+  }
+
+  private async completeApplicationTakeover(runId: string, request: Request) {
+    const input = (await request.json().catch(() => ({}))) as {
+      interruptId?: string;
+    };
+    const { workflowId, current } = this.validateApplicationInterrupt(
+      runId,
+      input.interruptId,
+      "waiting_for_takeover"
+    );
+    await this.sendWorkflowEvent("FORM_FILL_WORKFLOW", workflowId, {
+      type: `application-takeover-${runId}-${current.interruptId}`,
+      payload: {
+        completed: true,
+        interruptId: current.interruptId
+      }
+    });
+    this.recordApplicationEvent(runId, "user:takeover-complete", {
+      interruptId: current.interruptId
+    });
+    return { accepted: true, runId };
+  }
+
+  private async retryApplication(runId: string, request: Request) {
+    const input = (await request.json().catch(() => ({}))) as {
+      interruptId?: string;
+    };
+    const { workflowId, current } = this.validateApplicationInterrupt(
+      runId,
+      input.interruptId,
+      "waiting_for_retry"
+    );
+    await this.sendWorkflowEvent("FORM_FILL_WORKFLOW", workflowId, {
+      type: `application-retry-${runId}-${current.interruptId}`,
+      payload: { retry: true, interruptId: current.interruptId }
+    });
+    this.recordApplicationEvent(runId, "user:retry", {
+      interruptId: current.interruptId
+    });
+    return { accepted: true, runId };
+  }
+
+  private async applicationTakeover(runId: string) {
+    const run = this.applicationRow(runId);
+    if (!run?.browserSessionId) {
+      throw new ApiError(
+        "VALIDATION_ERROR",
+        "The application has no active Browser Run session yet.",
+        409
+      );
+    }
+    if (
+      run.status !== "waiting_for_takeover" &&
+      run.status !== "waiting_for_approval"
+    ) {
+      throw new ApiError(
+        "VALIDATION_ERROR",
+        "Live View is available only while the application is paused for manual input or review.",
+        409
+      );
+    }
+    const latestPage = this.sql<{ url: string }>`
+      SELECT url FROM application_pages
+      WHERE run_id = ${runId}
+      ORDER BY page_index DESC, updated_at DESC LIMIT 1
+    `[0];
+    const preferredUrl = latestPage?.url || run.jobUrl;
+    const expectedOrigin = new URL(run.jobUrl).origin;
+    const view = await getBrowserRunSessionView(
+      this.env,
+      run.browserSessionId,
+      preferredUrl,
+      expectedOrigin
+    );
+    this.recordApplicationEvent(runId, "user:takeover-opened", {
+      status: run.status
+    });
+    return view;
+  }
+
+  private async cancelApplication(runId: string) {
+    const run = this.applicationRow(runId);
+    if (!run)
+      throw new ApiError(
+        "VALIDATION_ERROR",
+        "Application run was not found.",
+        404
+      );
+    if (
+      [
+        "ready_for_review",
+        "submitted",
+        "cancelled",
+        "failed",
+        "blocked"
+      ].includes(run.status)
+    ) {
+      throw new ApiError(
+        "VALIDATION_ERROR",
+        "This application task has already finished and cannot be cancelled.",
+        409
+      );
+    }
+    // Persist cancellation before terminating the Workflow. Its error callback
+    // can race termination, and must observe this terminal state rather than
+    // overwrite it with `failed`.
+    await this.workflowUpdateApplication(runId, {
+      status: "cancelled",
+      message:
+        "Cancellation was requested. No new action will start; if an external action was already in flight, verify its outcome with the destination."
+    });
+    if (run.workflowId) {
+      await this.terminateWorkflow(run.workflowId).catch(() => undefined);
+    }
+    if (run.browserSessionId) {
+      await this.workflowReleaseApplicationBrowserSession(
+        runId,
+        run.browserSessionId
+      ).catch(() => undefined);
+    }
+    return { cancelled: true, runId };
   }
 
   private getResumeProfileLocal(): ResumeProfile | null {
@@ -260,6 +1202,60 @@ export class ChatAgent extends AIChatAgent<Env> {
       )
     `;
     return profile;
+  }
+
+  private getResumeFileLocal() {
+    const row = this.sql<{
+      object_key: string;
+      file_name: string;
+      media_type: string;
+    }>`SELECT object_key, file_name, media_type FROM resume_files WHERE id = ${"default"} LIMIT 1`[0];
+    return row && row.media_type === "application/pdf"
+      ? {
+          key: row.object_key,
+          name: row.file_name,
+          mediaType: "application/pdf" as const
+        }
+      : undefined;
+  }
+
+  private async saveResumeFileLocal(input: {
+    fileData: string;
+    fileName?: string;
+    mediaType?: string;
+  }) {
+    if ((input.mediaType || "application/pdf") !== "application/pdf") {
+      throw new Error("Only PDF resume files can be saved.");
+    }
+    const bytes = Uint8Array.from(
+      atob(normalizeFileData(input.fileData)),
+      (character) => character.charCodeAt(0)
+    );
+    const ownerDigest = await crypto.subtle.digest(
+      "SHA-256",
+      new TextEncoder().encode(this.name)
+    );
+    const ownerHash = [...new Uint8Array(ownerDigest)]
+      .slice(0, 16)
+      .map((byte) => byte.toString(16).padStart(2, "0"))
+      .join("");
+    const objectKey = `${ownerHash}/resume.pdf`;
+    const fileName = (input.fileName || "resume.pdf").replace(
+      /[^a-zA-Z0-9._ -]/g,
+      "_"
+    );
+    await this.env.RESUME_FILES.put(objectKey, bytes, {
+      httpMetadata: { contentType: "application/pdf" },
+      customMetadata: { originalName: fileName }
+    });
+    this.sql`
+      INSERT OR REPLACE INTO resume_files (
+        id, object_key, file_name, media_type, updated_at
+      ) VALUES (
+        ${"default"}, ${objectKey}, ${fileName}, ${"application/pdf"}, ${Date.now()}
+      )
+    `;
+    return this.getResumeFileLocal();
   }
 
   private resumeOwnerName() {
@@ -829,6 +1825,16 @@ If there is no durable profile fact, return an empty memories array.`,
 
   override async fetch(request: Request) {
     const url = new URL(request.url);
+
+    if (url.pathname === "/demo/application-form" && request.method === "GET") {
+      return new Response(renderApplicationDemoPage(), {
+        headers: {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "no-store",
+          "X-Robots-Tag": "noindex, nofollow"
+        }
+      });
+    }
     const requestId = getRequestId(request);
 
     if (url.pathname === "/internal/auth-sync") {
@@ -950,6 +1956,13 @@ If there is no durable profile fact, return an empty memories array.`,
                 profile,
                 input.fileName
               );
+              if (input.fileData) {
+                await this.saveResumeFileLocal({
+                  fileData: input.fileData,
+                  fileName: input.fileName,
+                  mediaType: input.mediaType
+                });
+              }
             } catch (error) {
               console.error("Resume profile storage failed", error);
               return errorJson(
@@ -1002,6 +2015,93 @@ If there is no durable profile fact, return an empty memories array.`,
             "Unable to access session storage.",
             500
           ),
+          requestId
+        );
+      }
+    }
+
+    if (url.pathname.startsWith("/internal/applications")) {
+      if (request.headers.get("X-WorkingHelper-Internal") !== "applications") {
+        return errorJson(
+          new ApiError("AUTHENTICATION_REQUIRED", "Internal route only.", 401),
+          requestId
+        );
+      }
+      try {
+        const match = url.pathname.match(
+          /^\/internal\/applications(?:\/([^/]+))?(?:\/(answers|approve|cancel|takeover|takeover-complete|retry))?$/
+        );
+        const runId = match?.[1] ? decodeURIComponent(match[1]) : null;
+        const action = match?.[2] || null;
+        if (runId === "demo" && !action && request.method === "POST") {
+          return successJson(await this.createDemoApplicationRun(), {
+            status: 201
+          });
+        }
+        if (!runId && request.method === "POST") {
+          return successJson(await this.createApplicationRun(request), {
+            status: 201
+          });
+        }
+        if (!runId && request.method === "GET") {
+          return successJson({ applications: this.applicationList() });
+        }
+        if (runId && !action && request.method === "GET") {
+          const detail = this.applicationDetail(runId);
+          return detail
+            ? successJson(detail)
+            : errorJson(
+                new ApiError(
+                  "VALIDATION_ERROR",
+                  "Application run was not found.",
+                  404
+                ),
+                requestId
+              );
+        }
+        if (runId && action === "answers" && request.method === "POST") {
+          return successJson(await this.answerApplication(runId, request));
+        }
+        if (runId && action === "approve" && request.method === "POST") {
+          return successJson(await this.approveApplication(runId, request));
+        }
+        if (runId && action === "cancel" && request.method === "POST") {
+          return successJson(await this.cancelApplication(runId));
+        }
+        if (runId && action === "takeover" && request.method === "GET") {
+          return successJson(await this.applicationTakeover(runId));
+        }
+        if (
+          runId &&
+          action === "takeover-complete" &&
+          request.method === "POST"
+        ) {
+          return successJson(
+            await this.completeApplicationTakeover(runId, request)
+          );
+        }
+        if (runId && action === "retry" && request.method === "POST") {
+          return successJson(await this.retryApplication(runId, request));
+        }
+        return errorJson(
+          new ApiError(
+            "VALIDATION_ERROR",
+            "Unsupported application route.",
+            404
+          ),
+          requestId
+        );
+      } catch (error) {
+        return errorJson(
+          error instanceof ApiError
+            ? error
+            : new ApiError(
+                "APPLICATION_ERROR",
+                error instanceof Error
+                  ? error.message
+                  : "Application operation failed.",
+                500
+              ),
           requestId
         );
       }
@@ -1118,6 +2218,23 @@ If there is no durable profile fact, return an empty memories array.`,
         this.saveSharedResumeProfile(profile, sourceName),
       getResumeOwnerName: () => this.resumeOwnerName(),
       startMeetingWorkflow: (params) => this.startMeetingWorkflow(params),
+      startApplicationWorkflow: (params) =>
+        this.startSharedApplicationWorkflow(params),
+      getApplicationStatus: (runId) =>
+        this.sharedApplicationRequest<{
+          run: ApplicationRun;
+          pages: ApplicationPageResult[];
+          approvalToken?: string;
+        }>(runId),
+      answerApplication: (runId, answers) =>
+        this.sharedApplicationRequest(runId, "answers", { answers }),
+      approveApplication: (runId, approvalToken, approved) =>
+        this.sharedApplicationRequest(runId, "approve", {
+          approvalToken,
+          approved
+        }),
+      cancelApplication: (runId) =>
+        this.sharedApplicationRequest(runId, "cancel"),
       pendingActions
     });
 
@@ -1238,6 +2355,225 @@ If there is no durable profile fact, return an empty memories array.`,
     return sendGmailMessage(token, input);
   }
 
+  async workflowProcessApplicationPage(input: {
+    runId: string;
+    ownerName: string;
+    url: string;
+    pageIndex: number;
+    browserSessionId?: string;
+    answers?: Record<string, string>;
+    advance?: boolean;
+    submitApproved?: boolean;
+    approvalToken?: string;
+    expectedUrl?: string;
+    expectedOrigin?: string;
+    expectedFingerprint?: string;
+    expectedAction?: ApplicationPageResult["nextAction"];
+  }) {
+    const applicationRun = this.applicationRow(input.runId);
+    const isDemo =
+      applicationRun?.jobUrl ===
+      "https://workinghelper.com/demo/application-form";
+    const resume = isDemo
+      ? {
+          name: "AitherPath Demo Applicant",
+          email: "demo@example.com",
+          skills: [{ name: "TypeScript" }],
+          projects: [],
+          education: [],
+          experience: []
+        }
+      : this.getResumeProfileLocal();
+    if (!resume) throw new Error("The resume profile is unavailable.");
+    if (input.submitApproved) {
+      const run = this.sql<{
+        approval_token: string | null;
+        approval_used: number;
+      }>`
+        SELECT approval_token, approval_used FROM application_runs
+        WHERE run_id = ${input.runId}
+          AND status = ${"waiting_for_approval"}
+          AND approval_token = ${input.approvalToken || ""}
+        LIMIT 1
+      `[0];
+      if (!run?.approval_token || !run.approval_used) {
+        throw new Error("Final submission has not been explicitly approved.");
+      }
+    }
+    const memoryAgent = this.env.ChatAgent.get(
+      this.env.ChatAgent.idFromName(`memory:${input.ownerName}`)
+    );
+    const memoryResponse = await memoryAgent.fetch(
+      new Request("https://workinghelper.com/internal/week3/memory", {
+        headers: { "X-WorkingHelper-Internal": "week3" }
+      })
+    );
+    const memoryPayload = await memoryResponse.json<{
+      data?: { memories?: MemoryEntry[] };
+    }>();
+    const profile = buildApplicantProfile(
+      resume,
+      memoryPayload.data?.memories || [],
+      isDemo ? undefined : this.getResumeFileLocal()
+    );
+    return processApplicationPage(this.env, { ...input, profile });
+  }
+
+  async workflowReleaseApplicationBrowserSession(
+    runId: string,
+    sessionId: string
+  ) {
+    const run = this.applicationRow(runId);
+    if (!run || run.browserSessionId !== sessionId) return;
+    await releaseApplicationBrowserSession(this.env, sessionId);
+    this.sql`
+      UPDATE application_runs
+      SET browser_session_id = ${null}, updated_at = ${Date.now()}
+      WHERE run_id = ${runId} AND browser_session_id = ${sessionId}
+    `;
+    this.recordApplicationEvent(runId, "browser:released");
+  }
+
+  async workflowRecordApplicationPage(
+    runId: string,
+    result: ApplicationPageResult & { browserSessionId?: string }
+  ) {
+    this.ensureWeek3Tables();
+    const persistedResult = this.redactApplicationPage(result);
+    this.sql`
+      INSERT OR REPLACE INTO application_pages (
+        run_id, page_index, url, title, fingerprint, result_json, updated_at
+      ) VALUES (
+        ${runId}, ${result.pageIndex}, ${persistedResult.url}, ${result.title},
+        ${result.fingerprint}, ${JSON.stringify(persistedResult)}, ${Date.now()}
+      )
+    `;
+    this.sql`
+      UPDATE application_runs
+      SET ats = ${result.ats}, current_page = ${result.pageIndex},
+          browser_session_id = ${result.browserSessionId || null},
+          updated_at = ${Date.now()}
+      WHERE run_id = ${runId}
+    `;
+    this.recordApplicationEvent(runId, "page:observed", {
+      pageIndex: result.pageIndex,
+      fingerprint: result.fingerprint,
+      nextAction: result.nextAction.kind,
+      waitingFieldIds: result.waitingFields.map((field) => field.fieldId)
+    });
+  }
+
+  async workflowCreateApplicationInterrupt(
+    runId: string,
+    kind: "questions" | "human_verification" | "retry" | "final_approval",
+    payload: Record<string, unknown>
+  ) {
+    const run = this.applicationRow(runId);
+    // startApplicationWorkflow assigns and persists the deterministic workflow
+    // ID before execution starts, so every callback must already be attached
+    // to that exact workflow instance.
+    if (!run?.workflowId || run.workflowId !== runId) {
+      throw new Error("Application run was not found.");
+    }
+    if (
+      [
+        "ready_for_review",
+        "submitted",
+        "cancelled",
+        "failed",
+        "blocked"
+      ].includes(run.status)
+    ) {
+      throw new Error(
+        "A completed application cannot create a new checkpoint."
+      );
+    }
+    const interruptId = crypto.randomUUID();
+    const storedPayload = this.sanitizeApplicationInterruptPayload(
+      kind,
+      payload
+    );
+    this.recordApplicationEvent(
+      runId,
+      `interrupt:${kind}`,
+      storedPayload,
+      interruptId
+    );
+    return interruptId;
+  }
+
+  async workflowUpdateApplication(
+    runId: string,
+    update: {
+      status?: ApplicationStatus;
+      currentPage?: number;
+      browserSessionId?: string;
+      message?: string;
+    }
+  ): Promise<ApplicationStatus> {
+    this.ensureWeek3Tables();
+    const run = this.applicationRow(runId);
+    if (!run) throw new Error("Application run was not found.");
+    const terminal = new Set<ApplicationStatus>([
+      "ready_for_review",
+      "submitted",
+      "failed",
+      "blocked",
+      "cancelled"
+    ]);
+    if (
+      terminal.has(run.status) &&
+      update.status &&
+      update.status !== run.status
+    ) {
+      return run.status;
+    }
+    const effectiveStatus = update.status || run.status;
+    this.sql`
+      UPDATE application_runs SET
+        status = ${effectiveStatus},
+        current_page = ${update.currentPage ?? run.currentPage},
+        browser_session_id = ${update.browserSessionId || run.browserSessionId || null},
+        message = ${update.message || run.message || null},
+        updated_at = ${Date.now()}
+      WHERE run_id = ${runId}
+    `;
+    this.broadcast(
+      JSON.stringify({ type: "application-progress", runId, ...update })
+    );
+    return effectiveStatus;
+  }
+
+  async workflowSaveApplicationAnswers(
+    runId: string,
+    answers: Record<string, string>
+  ) {
+    this.ensureWeek3Tables();
+    // The Workflow already durably carries these answers for the current run.
+    // Do not duplicate user-authored screening, legal, or demographic answers
+    // as plaintext application records. Clear values written by older builds.
+    this.sql`DELETE FROM application_answers WHERE run_id = ${runId}`;
+    this.recordApplicationEvent(runId, "answers:attached-to-workflow", {
+      fieldIds: Object.keys(answers)
+    });
+  }
+
+  async workflowSetApplicationApproval(runId: string, approvalToken: string) {
+    this.ensureWeek3Tables();
+    const run = this.applicationRow(runId);
+    if (
+      !run ||
+      ["submitted", "cancelled", "failed", "blocked"].includes(run.status)
+    ) {
+      throw new Error("The application is not eligible for final approval.");
+    }
+    this.sql`
+      UPDATE application_runs
+      SET approval_token = ${approvalToken}, approval_used = ${0}, updated_at = ${Date.now()}
+      WHERE run_id = ${runId}
+    `;
+  }
+
   async onWorkflowProgress(
     workflowName: string,
     instanceId: string,
@@ -1275,6 +2611,42 @@ If there is no durable profile fact, return an empty memories array.`,
     error: unknown
   ) {
     this.sql`DELETE FROM active_workflows WHERE workflow_id = ${instanceId}`;
+    if (workflowName === "FORM_FILL_WORKFLOW") {
+      const run = this.sql<{ run_id: string; status: ApplicationStatus }>`
+        SELECT run_id, status FROM application_runs
+        WHERE workflow_id = ${instanceId} LIMIT 1
+      `[0];
+      if (
+        run &&
+        ![
+          "ready_for_review",
+          "submitted",
+          "cancelled",
+          "blocked",
+          "failed"
+        ].includes(run.status)
+      ) {
+        const application = this.applicationRow(run.run_id);
+        if (application?.browserSessionId) {
+          await this.workflowReleaseApplicationBrowserSession(
+            run.run_id,
+            application.browserSessionId
+          ).catch(() => undefined);
+        }
+        this.sql`
+          UPDATE application_runs SET
+            status = ${"failed"},
+            message = ${"The application workflow stopped unexpectedly. No final submission was attempted; start a new draft or retry after reviewing the error."},
+            updated_at = ${Date.now()}
+          WHERE run_id = ${run.run_id}
+            AND status NOT IN (${"ready_for_review"}, ${"submitted"}, ${"cancelled"}, ${"blocked"}, ${"failed"})
+        `;
+        this.recordApplicationEvent(run.run_id, "workflow:error", {
+          workflowName,
+          instanceId
+        });
+      }
+    }
     this.broadcast(
       JSON.stringify({
         type: "workflow-error",
@@ -1287,6 +2659,7 @@ If there is no durable profile fact, return an empty memories array.`,
 }
 
 export { ScheduleMeetingWorkflow } from "./workflows/scheduleMeeting";
+export { FormFillWorkflow } from "./workflows/formFill";
 
 export default {
   async fetch(request: Request, env: Env) {
@@ -1294,6 +2667,44 @@ export default {
     if (canonicalRedirect) return canonicalRedirect;
 
     const url = new URL(request.url);
+
+    // This deterministic form is a top-level Worker route. Keeping it here
+    // makes the workflow's public URL reachable without first routing through
+    // a named Agent Durable Object (which would otherwise fall through to the
+    // static asset handler and return 404).
+    if (url.pathname === "/demo/application-form") {
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        return new Response("Method not allowed", {
+          status: 405,
+          headers: { Allow: "GET, HEAD" }
+        });
+      }
+      const body =
+        request.method === "HEAD" ? null : renderApplicationDemoPage();
+      return new Response(body, {
+        headers: {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "no-store",
+          "X-Robots-Tag": "noindex, nofollow",
+          "Content-Security-Policy":
+            "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+        }
+      });
+    }
+
+    // Agent-internal routes are callable only through a same-Worker Durable
+    // Object stub. Reject them before routeAgentRequest so a public caller
+    // cannot forge one of the fixed internal marker headers.
+    const isPublicInternalRoute =
+      url.pathname === "/internal" ||
+      url.pathname.startsWith("/internal/") ||
+      /^\/agents\/[^/]+\/[^/]+\/internal(?:\/|$)/.test(url.pathname);
+    if (isPublicInternalRoute) {
+      return errorJson(
+        new ApiError("AUTHENTICATION_REQUIRED", "Internal route only.", 404),
+        getRequestId(request)
+      );
+    }
 
     // User-facing LinkedIn connection flow. The browser session is keyed by
     // the signed-in/anonymous app user, so users never need to copy a session
@@ -1489,6 +2900,9 @@ export default {
 
     const week3Response = await handleWeek3Routes(request, env);
     if (week3Response) return week3Response;
+
+    const applicationResponse = await handleApplicationRoutes(request, env);
+    if (applicationResponse) return applicationResponse;
 
     const agentResponse = await routeAgentRequest(request, env);
     if (agentResponse) return agentResponse;

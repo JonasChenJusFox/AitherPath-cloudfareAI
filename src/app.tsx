@@ -20,6 +20,7 @@ import {
 } from "@cloudflare/kumo";
 import { Streamdown } from "streamdown";
 import { code } from "@streamdown/code";
+import { ApplicationInterruptPanel } from "./applications/ApplicationInterruptPanel";
 import {
   PaperPlaneRightIcon,
   StopIcon,
@@ -277,7 +278,23 @@ function getConfirmationPreview(
       ["Attendees", (values.attendeeEmails as string[] | undefined)?.join(", ")]
     ];
   }
+  if (toolName === "approveApplicationSubmission") {
+    const approved = values.approved;
+    return [
+      ["Application", values.runId],
+      ["Decision", approved === true ? "Submit" : "Do not submit"]
+    ];
+  }
   return Object.entries(values);
+}
+
+function getApprovalActionLabel(toolName: string) {
+  if (toolName === "sendGmailEmail") return "email";
+  if (toolName === "createCalendarEvent") return "calendar event";
+  if (toolName === "approveApplicationSubmission") {
+    return "application submission";
+  }
+  return "external action";
 }
 
 function ToolPartView({
@@ -299,8 +316,7 @@ function ToolPartView({
           <div className="flex items-center gap-2 mb-3">
             <GearIcon size={14} className="text-kumo-brand" />
             <Text size="sm" bold>
-              Confirm{" "}
-              {toolName === "sendGmailEmail" ? "email" : "calendar event"}
+              Confirm {getApprovalActionLabel(toolName)}
             </Text>
             <Badge variant="secondary">Approval required</Badge>
           </div>
@@ -1558,6 +1574,7 @@ export default function App() {
           onMessageSent={updateActiveReview}
           onOpenSidebar={() => setMobileSidebarOpen(true)}
         />
+        <ApplicationInterruptPanel enabled={gmailStatus.connected} />
       </div>
     </Suspense>
   );

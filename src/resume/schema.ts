@@ -7,7 +7,16 @@ export const resumeProfileSchema = z
   .object({
     name: optionalText(160),
     email: z.email().optional(),
+    phone: optionalText(80),
     location: optionalText(160),
+    links: z
+      .object({
+        linkedin: optionalText(500),
+        github: optionalText(500),
+        portfolio: optionalText(500)
+      })
+      .strict()
+      .optional(),
     summary: optionalText(3000),
     skills: z
       .array(

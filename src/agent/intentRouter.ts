@@ -3,6 +3,11 @@ export const AGENT_TOOL_NAMES = [
   "getResumeProfile",
   "saveResumeProfile",
   "evaluateJobMatch",
+  "startApplicationDraft",
+  "getApplicationStatus",
+  "answerApplicationFields",
+  "approveApplicationSubmission",
+  "cancelApplicationDraft",
   "listGmailInbox",
   "sendGmailEmail",
   "listTodayCalendarEvents",
@@ -28,6 +33,15 @@ export function selectActiveTools(message: string): AgentToolName[] {
     selected.add("searchJobs");
     selected.add("getResumeProfile");
     selected.add("evaluateJobMatch");
+    if (/\b(apply|application|form|greenhouse|lever)\b/.test(text)) {
+      selected.add("startApplicationDraft");
+    }
+  }
+  if (/\b(application|apply|form|greenhouse|lever|submission)\b/.test(text)) {
+    selected.add("getApplicationStatus");
+    selected.add("answerApplicationFields");
+    selected.add("approveApplicationSubmission");
+    selected.add("cancelApplicationDraft");
   }
   if (
     /\b(resume|cv|curriculum vitae|skills|experience|education|upload)\b/.test(

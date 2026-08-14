@@ -1,0 +1,774 @@
+import { AgentWorkflow } from "agents/workflows";
+import type { AgentWorkflowEvent, AgentWorkflowStep } from "agents/workflows";
+import type { ChatAgent } from "../server";
+import {
+  MAX_APPLICATION_PAGES,
+  type ApplicationPageResult,
+  type ApplicationStatus,
+  type FormFillWorkflowParams
+} from "../applications/types";
+
+type BrowserResult = ApplicationPageResult & { browserSessionId: string };
+type DurableBrowserResult = ReturnType<typeof durableBrowserResult>;
+
+type InterruptEvent = {
+  interruptId?: string;
+};
+
+type AnswerEvent = InterruptEvent & {
+  answers: Record<string, string>;
+};
+
+type TakeoverEvent = InterruptEvent & {
+  completed: boolean;
+};
+
+type RetryEvent = InterruptEvent & {
+  retry: boolean;
+};
+
+type ApprovalEvent = InterruptEvent & {
+  approved: boolean;
+  approvalToken: string;
+};
+
+type WorkflowOutcome = {
+  runId: string;
+  submitted: boolean;
+  status: ApplicationStatus;
+  submissionReceipt?: string;
+};
+
+type WorkflowBrowserInput = Parameters<
+  ChatAgent["workflowProcessApplicationPage"]
+>[0] & {
+  expectedUrl?: string;
+  expectedOrigin?: string;
+  expectedFingerprint?: string;
+  expectedAction?: ApplicationPageResult["nextAction"];
+};
+
+type WorkflowAgent = ChatAgent & {
+  workflowProcessApplicationPage: (
+    input: WorkflowBrowserInput
+  ) => Promise<BrowserResult>;
+  workflowReleaseApplicationBrowserSession: (
+    runId: string,
+    sessionId: string
+  ) => Promise<void>;
+};
+
+const MAX_PAGE_CYCLES = 20;
+// Browser Run is launched with a ten-minute keep-alive. Human input must
+// arrive before that reusable context can be collected.
+export const INTERRUPT_TIMEOUT = "8 minutes";
+
+function plainJson<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+/** Remove RPC proxy/dispose symbols before a Browser result enters durable state. */
+function durableBrowserResult(value: BrowserResult) {
+  return plainJson({
+    ats: value.ats,
+    url: value.url,
+    origin: value.origin,
+    title: value.title,
+    pageIndex: value.pageIndex,
+    fingerprint: value.fingerprint,
+    // The workflow needs field metadata for decisions, not applicant values.
+    // Keep user answers in the dedicated workflow answer state below and do
+    // not duplicate them inside every durable browser-step result.
+    fields: value.fields.map((field) => {
+      const { value: _value, ...safeField } = field;
+      const { currentValue: _currentValue, ...descriptor } = field.descriptor;
+      return { ...safeField, descriptor };
+    }),
+    filled: value.filled,
+    errors: value.errors,
+    nextAction: value.nextAction,
+    waitingFields: value.waitingFields,
+    interruption: value.interruption,
+    submissionOutcome: value.submissionOutcome,
+    submissionReceipt: value.submissionReceipt,
+    browserSessionId: value.browserSessionId
+  });
+}
+
+function errorMessage(error: unknown) {
+  return error instanceof Error ? error.message : String(error);
+}
+
+export function isWorkflowTimeout(error: unknown) {
+  return /(?:time(?:d)?\s*out|timeout|expired)/i.test(errorMessage(error));
+}
+
+export function shouldReplaceBrowserSession(error: unknown) {
+  return /(?:session (?:expired|no longer)|could not be reconnected|no reusable application page|original browser context)/i.test(
+    errorMessage(error)
+  );
+}
+
+export function isRecoverableBrowserError(error: unknown) {
+  return !/(?:resume profile is unavailable|final submission has not been explicitly approved|approval token|only PDF resume files)/i.test(
+    errorMessage(error)
+  );
+}
+
+export function isApprovalContextMismatch(error: unknown) {
+  return /(?:approval context mismatch|page changed after it was reviewed)/i.test(
+    errorMessage(error)
+  );
+}
+
+export function approvalContext(result: ApplicationPageResult) {
+  let expectedOrigin: string;
+  try {
+    expectedOrigin = new URL(result.url).origin;
+  } catch {
+    expectedOrigin = "invalid:";
+  }
+  return {
+    expectedUrl: result.url,
+    expectedOrigin,
+    expectedFingerprint: result.fingerprint,
+    expectedAction: plainJson(result.nextAction)
+  };
+}
+
+export function hasConfirmedSubmission(result: ApplicationPageResult) {
+  return (
+    result.submissionOutcome === "confirmed" &&
+    Boolean(result.submissionReceipt?.trim())
+  );
+}
+
+export class FormFillWorkflow extends AgentWorkflow<
+  ChatAgent,
+  FormFillWorkflowParams
+> {
+  async run(
+    event: AgentWorkflowEvent<FormFillWorkflowParams>,
+    step: AgentWorkflowStep
+  ) {
+    const input = event.payload;
+    let currentUrl = input.jobUrl;
+    let browserSessionId: string | undefined;
+    let answers: Record<string, string> = {};
+    let interruptSequence = 0;
+
+    const complete = async (
+      status: ApplicationStatus,
+      message: string,
+      submitted = false,
+      submissionReceipt?: string
+    ): Promise<WorkflowOutcome> => {
+      const effectiveStatus = await this.agent.workflowUpdateApplication(
+        input.runId,
+        {
+          status,
+          browserSessionId,
+          message
+        }
+      );
+      const effectiveSubmitted = submitted && effectiveStatus === "submitted";
+      const outcome: WorkflowOutcome = {
+        runId: input.runId,
+        submitted: effectiveSubmitted,
+        status: effectiveStatus,
+        ...(effectiveSubmitted && submissionReceipt
+          ? { submissionReceipt }
+          : {})
+      };
+      if (browserSessionId) {
+        try {
+          await step.do(
+            `release-terminal-browser-${status}`,
+            { retries: { limit: 0, delay: "1 second" } },
+            () =>
+              (
+                this.agent as unknown as WorkflowAgent
+              ).workflowReleaseApplicationBrowserSession(
+                input.runId,
+                browserSessionId!
+              )
+          );
+        } catch {
+          // Cleanup is best effort and must never change the durable outcome.
+          // Browser Run's keep-alive remains the final backstop.
+        }
+      }
+      await step.reportComplete(outcome);
+      return outcome;
+    };
+
+    const waitForInterrupt = async <T extends InterruptEvent>(
+      name: string,
+      type: string,
+      interruptId: string
+    ): Promise<
+      { ok: true; payload: T } | { ok: false; outcome: WorkflowOutcome }
+    > => {
+      try {
+        const received = await step.waitForEvent<InterruptEvent>(name, {
+          type,
+          timeout: INTERRUPT_TIMEOUT
+        });
+        if (received.payload.interruptId !== interruptId) {
+          return {
+            ok: false,
+            outcome: await complete(
+              "failed",
+              "The application received a stale or mismatched resume event. Start a fresh retry from the application control."
+            )
+          };
+        }
+        return { ok: true, payload: received.payload as T };
+      } catch (error) {
+        const timedOut = isWorkflowTimeout(error);
+        return {
+          ok: false,
+          outcome: await complete(
+            timedOut ? "blocked" : "failed",
+            timedOut
+              ? "The application stayed paused for eight minutes without user input. The Browser Run safety window expired, so it was blocked without submitting."
+              : "The durable application interrupt failed. No submission was attempted."
+          )
+        };
+      }
+    };
+
+    const createInterrupt = async (
+      kind: "questions" | "human_verification" | "retry" | "final_approval",
+      payload: Record<string, unknown>,
+      pageIndex: number,
+      cycle: number
+    ) => {
+      interruptSequence += 1;
+      return step.do(
+        `create-${kind}-interrupt-${pageIndex}-${cycle}-${interruptSequence}`,
+        { retries: { limit: 0, delay: "1 second" } },
+        () =>
+          this.agent.workflowCreateApplicationInterrupt(
+            input.runId,
+            kind,
+            payload
+          )
+      );
+    };
+
+    const pauseForRetry = async (
+      error: unknown,
+      phase: "observe_and_fill" | "next_click",
+      pageIndex: number,
+      cycle: number
+    ): Promise<
+      | { resumed: true; replaceSession: boolean }
+      | { resumed: false; outcome: WorkflowOutcome }
+    > => {
+      let interruptId: string;
+      try {
+        interruptId = await createInterrupt(
+          "retry",
+          {
+            phase,
+            error: errorMessage(error),
+            mayHaveActed: phase === "next_click"
+          },
+          pageIndex,
+          cycle
+        );
+      } catch {
+        return {
+          resumed: false,
+          outcome: await complete(
+            "failed",
+            "The application could not create a durable retry checkpoint. No submission was attempted."
+          )
+        };
+      }
+      await this.agent.workflowUpdateApplication(input.runId, {
+        status: "waiting_for_retry",
+        browserSessionId,
+        currentPage: pageIndex,
+        message:
+          phase === "next_click"
+            ? "The Next action may have completed, but its result could not be confirmed. Retry will inspect the page before taking another action."
+            : "The browser step failed after bounded retries. The workflow is paused and can resume from this checkpoint."
+      });
+      const retry = await waitForInterrupt<RetryEvent>(
+        `wait-for-retry-${pageIndex}-${cycle}-${interruptId}`,
+        `application-retry-${input.runId}-${interruptId}`,
+        interruptId
+      );
+      if (!retry.ok) return { resumed: false, outcome: retry.outcome };
+      if (!retry.payload.retry) {
+        return {
+          resumed: false,
+          outcome: await complete(
+            "blocked",
+            "The retry checkpoint was resumed without retry consent. No submission was attempted."
+          )
+        };
+      }
+      await this.agent.workflowUpdateApplication(input.runId, {
+        status: "running",
+        message: "Retrying from the durable application checkpoint."
+      });
+      return {
+        resumed: true,
+        replaceSession:
+          phase === "observe_and_fill" && shouldReplaceBrowserSession(error)
+      };
+    };
+
+    const pauseForManualReview = async (
+      reason: string,
+      pageIndex: number,
+      cycle: number,
+      resumeAfterReview: boolean
+    ): Promise<
+      { resumed: true } | { resumed: false; outcome: WorkflowOutcome }
+    > => {
+      let interruptId: string;
+      try {
+        interruptId = await createInterrupt(
+          "human_verification",
+          {
+            reason,
+            pageIndex,
+            manualReview: true
+          },
+          pageIndex,
+          cycle
+        );
+      } catch {
+        return {
+          resumed: false,
+          outcome: await complete(
+            "failed",
+            "The application could not create a durable manual-review checkpoint. No further action was attempted."
+          )
+        };
+      }
+      await this.agent.workflowUpdateApplication(input.runId, {
+        status: "waiting_for_takeover",
+        browserSessionId,
+        currentPage: pageIndex,
+        message: reason
+      });
+      const review = await waitForInterrupt<TakeoverEvent>(
+        `wait-for-manual-review-${pageIndex}-${cycle}-${interruptId}`,
+        `application-takeover-${input.runId}-${interruptId}`,
+        interruptId
+      );
+      if (!review.ok) return { resumed: false, outcome: review.outcome };
+      if (!review.payload.completed) {
+        return {
+          resumed: false,
+          outcome: await complete(
+            "blocked",
+            "Manual review was not completed. No further action was attempted."
+          )
+        };
+      }
+      if (!resumeAfterReview) {
+        return {
+          resumed: false,
+          outcome: await complete(
+            "ready_for_review",
+            "Manual review was completed. The workflow stopped without retrying an uncertain external action."
+          )
+        };
+      }
+      await this.agent.workflowUpdateApplication(input.runId, {
+        status: "running",
+        message: "Manual review completed. Re-scanning the same browser page."
+      });
+      return { resumed: true };
+    };
+
+    await this.agent.workflowUpdateApplication(input.runId, {
+      status: "running",
+      message: "Opening the application and identifying the ATS."
+    });
+
+    for (let pageIndex = 0; pageIndex < MAX_APPLICATION_PAGES; pageIndex += 1) {
+      let advanced = false;
+
+      for (let cycle = 0; cycle < MAX_PAGE_CYCLES; cycle += 1) {
+        let observed: DurableBrowserResult;
+        try {
+          observed = (await step.do(
+            `observe-and-fill-${pageIndex}-${cycle}`,
+            {
+              retries: {
+                limit: 3,
+                delay: "2 seconds",
+                backoff: "exponential"
+              }
+            },
+            async () =>
+              durableBrowserResult(
+                await (
+                  this.agent as unknown as WorkflowAgent
+                ).workflowProcessApplicationPage({
+                  runId: input.runId,
+                  ownerName: input.ownerName,
+                  url: currentUrl,
+                  pageIndex,
+                  browserSessionId,
+                  answers,
+                  advance: false
+                })
+              )
+          )) as DurableBrowserResult;
+        } catch (error) {
+          if (!isRecoverableBrowserError(error)) {
+            return complete(
+              "failed",
+              "The application encountered a non-recoverable profile or approval error. No submission was attempted."
+            );
+          }
+          const retry = await pauseForRetry(
+            error,
+            "observe_and_fill",
+            pageIndex,
+            cycle
+          );
+          if (!retry.resumed) return retry.outcome;
+          if (retry.replaceSession) browserSessionId = undefined;
+          continue;
+        }
+
+        browserSessionId = observed.browserSessionId;
+        currentUrl = observed.url;
+        await this.agent.workflowRecordApplicationPage(input.runId, observed);
+        await this.reportProgress({
+          step: `page-${pageIndex + 1}`,
+          status: observed.interruption ? "pending" : "running",
+          message: observed.interruption
+            ? observed.interruption.reason
+            : `Filled ${observed.filled} field(s) on page ${pageIndex + 1}.`,
+          percent: Math.min(0.85, (pageIndex + 1) / MAX_APPLICATION_PAGES)
+        });
+
+        if (observed.interruption?.kind === "human_verification") {
+          let interruptId: string;
+          try {
+            interruptId = await createInterrupt(
+              "human_verification",
+              {
+                reason: observed.interruption.reason,
+                waitingFields:
+                  observed.interruption.fields || observed.waitingFields,
+                pageIndex
+              },
+              pageIndex,
+              cycle
+            );
+          } catch {
+            return complete(
+              "failed",
+              "The application could not create a manual-verification checkpoint. The browser was not closed and no submission was attempted."
+            );
+          }
+          await this.agent.workflowUpdateApplication(input.runId, {
+            status: "waiting_for_takeover",
+            browserSessionId,
+            currentPage: pageIndex,
+            message:
+              "Human verification is required. Complete it in this application’s Live View, close only the Live View tab, then resume here."
+          });
+          const takeover = await waitForInterrupt<TakeoverEvent>(
+            `wait-for-takeover-${pageIndex}-${cycle}-${interruptId}`,
+            `application-takeover-${input.runId}-${interruptId}`,
+            interruptId
+          );
+          if (!takeover.ok) return takeover.outcome;
+          if (!takeover.payload.completed) {
+            return complete(
+              "blocked",
+              "Human verification was not confirmed. The application remained unsubmitted."
+            );
+          }
+          await this.agent.workflowUpdateApplication(input.runId, {
+            status: "running",
+            message:
+              "Rechecking the same browser session after manual verification."
+          });
+          // Never inject a synthetic CAPTCHA answer. The next durable observe
+          // step verifies that the challenge actually disappeared.
+          continue;
+        }
+
+        if (
+          observed.interruption?.kind === "questions" ||
+          observed.waitingFields.length > 0
+        ) {
+          const waitingFields =
+            observed.interruption?.fields || observed.waitingFields;
+          let interruptId: string;
+          try {
+            interruptId = await createInterrupt(
+              "questions",
+              {
+                reason:
+                  observed.interruption?.reason ||
+                  "The application needs one or more verified user answers.",
+                waitingFields,
+                pageIndex
+              },
+              pageIndex,
+              cycle
+            );
+          } catch {
+            return complete(
+              "failed",
+              "The application could not create a durable question checkpoint. No submission was attempted."
+            );
+          }
+          await this.agent.workflowUpdateApplication(input.runId, {
+            status: "waiting_for_answer",
+            browserSessionId,
+            currentPage: pageIndex,
+            message:
+              "The application needs your answer to an unknown, custom, or sensitive question."
+          });
+          const answer = await waitForInterrupt<AnswerEvent>(
+            `wait-for-answer-${pageIndex}-${cycle}-${interruptId}`,
+            `application-answer-${input.runId}-${interruptId}`,
+            interruptId
+          );
+          if (!answer.ok) return answer.outcome;
+          if (Object.keys(answer.payload.answers || {}).length === 0) {
+            return complete(
+              "blocked",
+              "The application resumed without a verified answer. It remained unsubmitted."
+            );
+          }
+          answers = { ...answers, ...answer.payload.answers };
+          await this.agent.workflowSaveApplicationAnswers(
+            input.runId,
+            answer.payload.answers
+          );
+          await this.agent.workflowUpdateApplication(input.runId, {
+            status: "running",
+            message: "Resuming with the user-confirmed application answers."
+          });
+          continue;
+        }
+
+        if (observed.nextAction.kind === "submit") {
+          const context = approvalContext(observed);
+          const approvalToken = (await step.do(
+            `prepare-final-approval-${pageIndex}-${cycle}`,
+            { retries: { limit: 0, delay: "1 second" } },
+            async () => {
+              const token = crypto.randomUUID();
+              await this.agent.workflowSetApplicationApproval(
+                input.runId,
+                token
+              );
+              return token;
+            }
+          )) as string;
+          let interruptId: string;
+          try {
+            interruptId = await createInterrupt(
+              "final_approval",
+              {
+                pageIndex,
+                action: observed.nextAction,
+                fingerprint: observed.fingerprint,
+                url: context.expectedUrl,
+                origin: context.expectedOrigin
+              },
+              pageIndex,
+              cycle
+            );
+          } catch {
+            return complete(
+              "failed",
+              "The application could not create the final approval checkpoint. It was not submitted."
+            );
+          }
+          await this.agent.workflowUpdateApplication(input.runId, {
+            status: "waiting_for_approval",
+            browserSessionId,
+            currentPage: pageIndex,
+            message:
+              "The form reached its final Submit action. Explicit one-time approval is required."
+          });
+          const approval = await waitForInterrupt<ApprovalEvent>(
+            `wait-for-approval-${pageIndex}-${cycle}-${interruptId}`,
+            `application-approval-${input.runId}-${interruptId}`,
+            interruptId
+          );
+          if (!approval.ok) return approval.outcome;
+          if (approval.payload.approvalToken !== approvalToken) {
+            return complete(
+              "failed",
+              "The final approval token did not match this application checkpoint. No submission was attempted."
+            );
+          }
+          if (!approval.payload.approved) {
+            return complete("cancelled", "The user declined final submission.");
+          }
+
+          let submission: DurableBrowserResult;
+          try {
+            submission = (await step.do(
+              `submit-once-${pageIndex}-${cycle}-${interruptId}`,
+              // Submit has external side effects. Zero automatic retries avoids
+              // duplicate applications if the click succeeds but its response
+              // is lost.
+              { retries: { limit: 0, delay: "1 second" } },
+              async () =>
+                durableBrowserResult(
+                  await (
+                    this.agent as unknown as WorkflowAgent
+                  ).workflowProcessApplicationPage({
+                    runId: input.runId,
+                    ownerName: input.ownerName,
+                    url: currentUrl,
+                    pageIndex,
+                    browserSessionId,
+                    answers,
+                    submitApproved: true,
+                    approvalToken,
+                    ...context
+                  })
+                )
+            )) as DurableBrowserResult;
+          } catch (error) {
+            if (isApprovalContextMismatch(error)) {
+              await this.agent.workflowUpdateApplication(input.runId, {
+                status: "running",
+                message:
+                  "The page changed after approval. The old approval was discarded; re-scanning before requesting a new one."
+              });
+              continue;
+            }
+            const review = await pauseForManualReview(
+              "The approved Submit action returned an unknown result. Inspect the existing Live View before continuing; it will not be clicked again automatically.",
+              pageIndex,
+              cycle,
+              false
+            );
+            if (!review.resumed) return review.outcome;
+            continue;
+          }
+          browserSessionId = submission.browserSessionId;
+          currentUrl = submission.url;
+          await this.agent.workflowRecordApplicationPage(
+            input.runId,
+            submission
+          );
+          if (hasConfirmedSubmission(submission)) {
+            return complete(
+              "submitted",
+              "The application was submitted and the destination returned confirmation evidence.",
+              true,
+              submission.submissionReceipt
+            );
+          }
+          if (submission.submissionOutcome === "rejected") {
+            return complete(
+              "blocked",
+              `The destination rejected the submission${
+                submission.submissionReceipt
+                  ? `: ${submission.submissionReceipt}`
+                  : "."
+              }`
+            );
+          }
+          const review = await pauseForManualReview(
+            "The Submit action finished without reliable confirmation evidence. Verify its result in the existing Live View; the workflow will not click Submit again.",
+            pageIndex,
+            cycle,
+            false
+          );
+          if (!review.resumed) return review.outcome;
+          continue;
+        }
+
+        if (observed.nextAction.kind === "review") {
+          const review = await pauseForManualReview(
+            "The site requires a manual review step before Submit. Complete the review in Live View, then resume this checkpoint.",
+            pageIndex,
+            cycle,
+            true
+          );
+          if (!review.resumed) return review.outcome;
+          continue;
+        }
+
+        if (observed.nextAction.kind === "none") {
+          const review = await pauseForManualReview(
+            "No safe Next or Submit action was detected. Inspect the page in Live View, then confirm the manual review.",
+            pageIndex,
+            cycle,
+            false
+          );
+          if (!review.resumed) return review.outcome;
+          continue;
+        }
+
+        // Next changes page state. It is a separate durable step with no
+        // automatic retries; a failure pauses and re-observes before another
+        // click can ever occur.
+        try {
+          const next = (await step.do(
+            `next-once-${pageIndex}-${cycle}`,
+            { retries: { limit: 0, delay: "1 second" } },
+            async () =>
+              durableBrowserResult(
+                await (
+                  this.agent as unknown as WorkflowAgent
+                ).workflowProcessApplicationPage({
+                  runId: input.runId,
+                  ownerName: input.ownerName,
+                  url: currentUrl,
+                  pageIndex,
+                  browserSessionId,
+                  answers,
+                  advance: true,
+                  ...approvalContext(observed)
+                })
+              )
+          )) as DurableBrowserResult;
+          browserSessionId = next.browserSessionId;
+          currentUrl = next.url;
+          await this.agent.workflowRecordApplicationPage(input.runId, next);
+          advanced = true;
+          break;
+        } catch (error) {
+          const retry = await pauseForRetry(
+            error,
+            "next_click",
+            pageIndex,
+            cycle
+          );
+          if (!retry.resumed) return retry.outcome;
+          // Preserve the browser session after an uncertain Next result. The
+          // next cycle observes first and discovers whether navigation already
+          // happened before deciding if another click is safe.
+          continue;
+        }
+      }
+
+      if (!advanced) {
+        return complete(
+          "blocked",
+          "The application exceeded the per-page interruption safety limit. It remained unsubmitted."
+        );
+      }
+    }
+
+    return complete(
+      "blocked",
+      `The application exceeded the ${MAX_APPLICATION_PAGES}-page safety limit. It remained unsubmitted.`
+    );
+  }
+}

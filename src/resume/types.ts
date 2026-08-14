@@ -28,7 +28,13 @@ export type ResumeExperience = {
 export type ResumeProfile = {
   name?: string;
   email?: string;
+  phone?: string;
   location?: string;
+  links?: {
+    linkedin?: string;
+    github?: string;
+    portfolio?: string;
+  };
   summary?: string;
   skills: ResumeSkill[];
   projects: ResumeProject[];
