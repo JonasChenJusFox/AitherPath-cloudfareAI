@@ -87,7 +87,7 @@ export function createApplicationTools(context: AgentToolContext) {
     }),
     getApplicationStatus: tool({
       description:
-        "Read an application draft's current page, missing fields, errors, and whether final approval is required.",
+        "Read an existing application draft's current page, missing fields, errors, and whether final approval is required. Call this only with the runId returned by a successful startApplicationDraft call; a job URL is not a runId.",
       inputSchema: runSchema,
       execute: async ({ runId }) =>
         safeToolExecution(async () => {

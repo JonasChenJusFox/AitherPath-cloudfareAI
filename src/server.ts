@@ -206,6 +206,14 @@ export class ChatAgent extends AIChatAgent<Env> {
     `;
 
     this.sql`
+      CREATE TABLE IF NOT EXISTS agent_identity (
+        id TEXT PRIMARY KEY,
+        owner_name TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      )
+    `;
+
+    this.sql`
       CREATE TABLE IF NOT EXISTS pending_actions (
         id TEXT PRIMARY KEY,
         session_id TEXT NOT NULL,
@@ -891,8 +899,14 @@ export class ChatAgent extends AIChatAgent<Env> {
   }
 
   private async startSharedApplicationWorkflow(params: FormFillWorkflowParams) {
+    const profile = await this.getSharedResumeProfile();
+    if (!profile) {
+      throw new Error(
+        "The saved resume profile could not be resolved for this account. Please refresh the account session and try again."
+      );
+    }
     const agent = this.env.ChatAgent.get(
-      this.env.ChatAgent.idFromName(`resume:${params.ownerName}`)
+      this.env.ChatAgent.idFromName(this.applicationStorageName())
     );
     const response = await agent.fetch(
       new Request("https://workinghelper.com/internal/applications", {
@@ -924,9 +938,8 @@ export class ChatAgent extends AIChatAgent<Env> {
     action?: "answers" | "approve" | "cancel",
     body?: unknown
   ) {
-    const ownerName = this.resumeOwnerName();
     const agent = this.env.ChatAgent.get(
-      this.env.ChatAgent.idFromName(`resume:${ownerName}`)
+      this.env.ChatAgent.idFromName(this.applicationStorageName())
     );
     let requestBody = body;
     if (action === "answers" || action === "approve") {
@@ -1313,13 +1326,45 @@ export class ChatAgent extends AIChatAgent<Env> {
   }
 
   private resumeOwnerName() {
-    return this.memoryOwnerName || this.name || "anonymous";
+    return this.currentMemoryOwnerName() || this.name || "anonymous";
+  }
+
+  /**
+   * Auth sync happens on an HTTP request, while later chat/tool requests may
+   * run after the Durable Object has hibernated. Keep the opaque Google owner
+   * key in SQLite so resume/application routing does not fall back to a
+   * transient chat object after hibernation.
+   */
+  private currentMemoryOwnerName() {
+    if (this.memoryOwnerName) return this.memoryOwnerName;
+    this.ensureWeek3Tables();
+    const owner = this.sql<{ owner_name: string }>`
+      SELECT owner_name FROM agent_identity WHERE id = ${"default"} LIMIT 1
+    `[0]?.owner_name;
+    if (owner) this.memoryOwnerName = owner;
+    return owner || "";
+  }
+
+  private saveMemoryOwnerName(ownerName: string) {
+    this.ensureWeek3Tables();
+    this.memoryOwnerName = ownerName;
+    this.sql`
+      INSERT OR REPLACE INTO agent_identity (id, owner_name, updated_at)
+      VALUES (${"default"}, ${ownerName}, ${Date.now()})
+    `;
+    return ownerName;
+  }
+
+  private applicationStorageName() {
+    const ownerName = this.currentMemoryOwnerName();
+    return ownerName ? `resume:${ownerName}` : this.name;
   }
 
   private async getSharedResumeProfile() {
-    if (!this.memoryOwnerName) return this.getResumeProfileLocal();
+    const ownerName = this.currentMemoryOwnerName();
+    if (!ownerName) return this.getResumeProfileLocal();
     const agent = this.env.ChatAgent.get(
-      this.env.ChatAgent.idFromName(`resume:${this.memoryOwnerName}`)
+      this.env.ChatAgent.idFromName(`resume:${ownerName}`)
     );
     const response = await agent.fetch(
       new Request("https://workinghelper.com/internal/week3/resume/profile", {
@@ -1336,7 +1381,8 @@ export class ChatAgent extends AIChatAgent<Env> {
     profile: ResumeProfile,
     sourceName?: string
   ) {
-    if (!this.memoryOwnerName) {
+    const ownerName = this.currentMemoryOwnerName();
+    if (!ownerName) {
       const saved = this.saveResumeProfileLocal(profile, sourceName);
       await indexResumeProfile(this.env, this.resumeOwnerName(), saved).catch(
         () => false
@@ -1344,7 +1390,7 @@ export class ChatAgent extends AIChatAgent<Env> {
       return saved;
     }
     const agent = this.env.ChatAgent.get(
-      this.env.ChatAgent.idFromName(`resume:${this.memoryOwnerName}`)
+      this.env.ChatAgent.idFromName(`resume:${ownerName}`)
     );
     const response = await agent.fetch(
       new Request("https://workinghelper.com/internal/week3/resume/profile", {
@@ -1360,9 +1406,7 @@ export class ChatAgent extends AIChatAgent<Env> {
       data?: { profile?: ResumeProfile };
     }>();
     const saved = payload.data?.profile || profile;
-    await indexResumeProfile(this.env, this.memoryOwnerName, saved).catch(
-      () => false
-    );
+    await indexResumeProfile(this.env, ownerName, saved).catch(() => false);
     return saved;
   }
 
@@ -1591,13 +1635,12 @@ export class ChatAgent extends AIChatAgent<Env> {
   }
 
   private async listSharedMemory(key?: string) {
-    if (!this.memoryOwnerName) {
+    const ownerName = this.currentMemoryOwnerName();
+    if (!ownerName) {
       return this.listMemory(key);
     }
 
-    const agentId = this.env.ChatAgent.idFromName(
-      `memory:${this.memoryOwnerName}`
-    );
+    const agentId = this.env.ChatAgent.idFromName(`memory:${ownerName}`);
     const agent = this.env.ChatAgent.get(agentId);
     const memoryUrl = new URL(
       "https://workinghelper.com/internal/week3/memory"
@@ -1618,15 +1661,14 @@ export class ChatAgent extends AIChatAgent<Env> {
   }
 
   private async saveSharedMemoryValue(key: string, value: string) {
-    if (!this.memoryOwnerName) {
+    const ownerName = this.currentMemoryOwnerName();
+    if (!ownerName) {
       const memory = this.saveMemoryValue(key, value);
       await indexMemory(this.env, "anonymous", memory).catch(() => false);
       return memory;
     }
 
-    const agentId = this.env.ChatAgent.idFromName(
-      `memory:${this.memoryOwnerName}`
-    );
+    const agentId = this.env.ChatAgent.idFromName(`memory:${ownerName}`);
     const agent = this.env.ChatAgent.get(agentId);
     const response = await agent.fetch(
       new Request("https://workinghelper.com/internal/week3/memory", {
@@ -1643,17 +1685,16 @@ export class ChatAgent extends AIChatAgent<Env> {
     }>();
 
     const memory = payload.data || this.saveMemoryValue(key, value);
-    await indexMemory(this.env, this.memoryOwnerName, memory).catch(
-      () => false
-    );
+    await indexMemory(this.env, ownerName, memory).catch(() => false);
     return memory;
   }
 
   private async retrieveMemoryContext(query: string) {
     try {
+      const ownerName = this.currentMemoryOwnerName() || "anonymous";
       const memories = await retrieveRelevantMemories(
         this.env,
-        this.memoryOwnerName || "anonymous",
+        ownerName,
         query,
         5
       );
@@ -1664,11 +1705,7 @@ export class ChatAgent extends AIChatAgent<Env> {
       const legacyMemories = await this.listSharedMemory();
       await Promise.all(
         legacyMemories.map((memory) =>
-          indexMemory(
-            this.env,
-            this.memoryOwnerName || "anonymous",
-            memory
-          ).catch(() => false)
+          indexMemory(this.env, ownerName, memory).catch(() => false)
         )
       );
       return this.memoryContext(legacyMemories.slice(0, 5));
@@ -1912,9 +1949,9 @@ If there is no durable profile fact, return an empty memories array.`,
         ? await getGoogleIdentity(accessToken).catch(() => null)
         : null;
       const agentOwner = this.name.split(":")[0] || "anonymous";
-      this.memoryOwnerName = identity?.sub
-        ? `google:${identity.sub}`
-        : `anonymous:${agentOwner}`;
+      this.saveMemoryOwnerName(
+        identity?.sub ? `google:${identity.sub}` : `anonymous:${agentOwner}`
+      );
       return successJson({ synced: Boolean(this.gmailCookieHeader) });
     }
 
@@ -2345,7 +2382,7 @@ If there is no durable profile fact, return an empty memories array.`,
       "SCHEDULE_MEETING_WORKFLOW",
       params,
       {
-        metadata: { memoryOwnerName: this.memoryOwnerName }
+        metadata: { memoryOwnerName: this.currentMemoryOwnerName() }
       }
     );
     this.sql`
