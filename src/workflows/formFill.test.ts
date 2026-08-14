@@ -12,7 +12,8 @@ import {
   isApprovalContextMismatch,
   isRecoverableBrowserError,
   isWorkflowTimeout,
-  shouldReplaceBrowserSession
+  shouldReplaceBrowserSession,
+  shouldReplaceBrowserSessionForRetry
 } from "./formFill";
 
 describe("form-fill workflow interrupt budget", () => {
@@ -77,6 +78,23 @@ describe("form-fill workflow error classification", () => {
     "A selector disappeared from the current page."
   ])("preserves the session for other browser failures: %s", (error) => {
     expect(shouldReplaceBrowserSession(error)).toBe(false);
+  });
+
+  it("can safely restart the deterministic demo after an uncertain Next connection expires", () => {
+    expect(
+      shouldReplaceBrowserSessionForRetry(
+        "next_click",
+        new Error("The session expired."),
+        true
+      )
+    ).toBe(true);
+    expect(
+      shouldReplaceBrowserSessionForRetry(
+        "next_click",
+        new Error("The session expired."),
+        false
+      )
+    ).toBe(false);
   });
 
   it.each([

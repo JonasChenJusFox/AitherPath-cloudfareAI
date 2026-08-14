@@ -109,6 +109,17 @@ export function shouldReplaceBrowserSession(error: unknown) {
   );
 }
 
+export function shouldReplaceBrowserSessionForRetry(
+  phase: "observe_and_fill" | "next_click",
+  error: unknown,
+  isDemo: boolean
+) {
+  return (
+    shouldReplaceBrowserSession(error) &&
+    (phase === "observe_and_fill" || isDemo)
+  );
+}
+
 export function isRecoverableBrowserError(error: unknown) {
   return !/(?:resume profile is unavailable|final submission has not been explicitly approved|approval token|only PDF resume files)/i.test(
     errorMessage(error)
@@ -317,8 +328,11 @@ export class FormFillWorkflow extends AgentWorkflow<
       });
       return {
         resumed: true,
-        replaceSession:
-          phase === "observe_and_fill" && shouldReplaceBrowserSession(error)
+        replaceSession: shouldReplaceBrowserSessionForRetry(
+          phase,
+          error,
+          input.jobUrl === "https://workinghelper.com/demo/application-form"
+        )
       };
     };
 

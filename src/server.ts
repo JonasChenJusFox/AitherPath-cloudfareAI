@@ -1384,6 +1384,11 @@ export class ChatAgent extends AIChatAgent<Env> {
     return sessionId;
   }
 
+  private clearLinkedInSessionId() {
+    this.ensureWeek3Tables();
+    this.sql`DELETE FROM linkedin_browser_session WHERE id = ${"default"}`;
+  }
+
   private pendingActionRepository(): PendingActionRepository {
     this.ensureWeek3Tables();
 
@@ -1933,6 +1938,10 @@ If there is no durable profile fact, return an empty memories array.`,
         return successJson({
           sessionId: this.saveLinkedInSessionId(body.sessionId.trim())
         });
+      }
+      if (request.method === "DELETE") {
+        this.clearLinkedInSessionId();
+        return successJson({ sessionId: null });
       }
     }
 
@@ -2843,6 +2852,30 @@ export default {
           await getLinkedInBrowserSessionStatus(env, sessionId)
         );
       } catch (error) {
+        // A Browser Run session is ephemeral. Treat an expired/not-found
+        // session as a normal disconnected state and remove the stale binding
+        // so the client does not keep polling an ID that will always return
+        // 404/410.
+        if (
+          error instanceof ApiError &&
+          (error.status === 404 || error.status === 410)
+        ) {
+          const owner = agentName.split(":")[0] || agentName;
+          const agent = env.ChatAgent.get(
+            env.ChatAgent.idFromName(`linkedin:${owner}`)
+          );
+          await agent.fetch(
+            new Request("https://workinghelper.com/internal/linkedin/session", {
+              method: "DELETE",
+              headers: { "X-WorkingHelper-Internal": "linkedin" }
+            })
+          );
+          return successJson({
+            sessionId: null,
+            authenticated: false,
+            expired: true
+          });
+        }
         return errorJson(
           error instanceof ApiError
             ? error

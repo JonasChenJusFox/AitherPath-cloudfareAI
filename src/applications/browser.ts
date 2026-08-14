@@ -714,7 +714,7 @@ export function detectSubmissionOutcome(signals: {
 }
 
 async function launchOrConnect(env: Env, sessionId?: string) {
-  const { launch, connect } = await browserRuntime();
+  const { acquire, connect } = await browserRuntime();
   if (sessionId) {
     try {
       return {
@@ -729,8 +729,13 @@ async function launchOrConnect(env: Env, sessionId?: string) {
       );
     }
   }
+  // Acquire and then connect instead of using launch(). Cloudflare Playwright
+  // treats close() on a connected browser as a disconnect, so each durable
+  // Workflow step can release its exclusive Worker connection without
+  // terminating the Browser Run session or losing the page/context.
+  const acquired = await acquire(env.BROWSER, { keep_alive: 600_000 });
   return {
-    browser: await launch(env.BROWSER, { keep_alive: 600_000 }),
+    browser: await connect(env.BROWSER, { sessionId: acquired.sessionId }),
     connectedExisting: false
   };
 }
@@ -961,9 +966,11 @@ export async function processApplicationPage(
       502
     );
   } finally {
-    // Do not call browser.close() here: Cloudflare treats it as terminating the
-    // Browser Run session. The durable Workflow reconnects with sessionId on
-    // the next page/answer round; keep_alive handles idle collection.
+    // This browser was always obtained through connect(), including directly
+    // after acquire(). In Cloudflare Playwright, close() therefore disconnects
+    // only this Worker connection and preserves the Browser Run session,
+    // context, pages, and cookies for the next durable step.
+    await browser.close().catch(() => undefined);
   }
 }
 
