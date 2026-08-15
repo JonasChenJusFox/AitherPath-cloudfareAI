@@ -1,24 +1,30 @@
 import { tool } from "ai";
 import { z } from "zod";
-import { APPLY_SCORE_THRESHOLD } from "../../jobs/evaluation";
+import {
+  parseJobPostingUrl,
+  type ParsedJobPostingUrl
+} from "../../jobs/postingResolver";
 import { safeToolExecution } from "../toolErrors";
 import type { AgentToolContext } from "../types";
 
-const startSchema = z
+export const recommendedApplicationSchema = z
   .object({
-    jobUrl: z.url().refine((url) => {
-      if (!url.startsWith("https://")) return false;
-      const host = new URL(url).hostname.toLowerCase();
-      return (
-        host === "greenhouse.io" ||
-        host.endsWith(".greenhouse.io") ||
-        host === "lever.co" ||
-        host.endsWith(".lever.co")
-      );
-    }, "Use a Greenhouse or Lever HTTPS application URL."),
-    jobTitle: z.string().trim().min(1).max(240),
-    company: z.string().trim().min(1).max(240),
-    matchScore: z.number().int().min(0).max(100)
+    evaluationId: z.uuid()
+  })
+  .strict();
+
+export const directApplicationSchema = z
+  .object({
+    jobUrl: z.url().superRefine((url, refinement) => {
+      try {
+        parseJobPostingUrl(url);
+      } catch {
+        refinement.addIssue({
+          code: "custom",
+          message: "Use an official HTTPS Lever or Greenhouse job-posting URL."
+        });
+      }
+    })
   })
   .strict();
 
@@ -49,33 +55,104 @@ const approvalSchema = z
   })
   .strict();
 
+const DIRECT_APPLICATION_INTENT =
+  /(?:\bapply(?:ing)?\b|\bfill(?:ing)?(?:\s+(?:in|out))?\b|申请|投递|填写)/iu;
+const MESSAGE_URL = /https:\/\/[^\s<>"'`]+/giu;
+
+function postingIdentity(posting: ParsedJobPostingUrl) {
+  return `${posting.ats}:${posting.region}:${posting.companySite}:${posting.postingId}`;
+}
+
+function trimUrlPunctuation(url: string) {
+  return url.replace(/[),.;!?\]}]+$/u, "");
+}
+
+function supportedUrlsInMessage(message: string) {
+  return [...message.matchAll(MESSAGE_URL)].flatMap((match) => {
+    const candidate = trimUrlPunctuation(match[0]);
+    try {
+      return [{ raw: candidate, parsed: parseJobPostingUrl(candidate) }];
+    } catch {
+      return [];
+    }
+  });
+}
+
+function isCanonicalApplyUrl(raw: string, parsed: ParsedJobPostingUrl) {
+  const url = new URL(raw);
+  if (url.search) return false;
+  const pathname = url.pathname.replace(/\/$/u, "");
+  const normalized = `${url.origin}${pathname}${url.hash}`;
+  return (
+    normalized === parsed.applyUrl ||
+    (pathname.endsWith("/apply") && url.hash === "")
+  );
+}
+
+/**
+ * Authorizes the direct-fill path from server-owned conversation state, never
+ * from a model-supplied boolean. The requested URL must identify the same
+ * allowlisted ATS posting that appeared in the latest user message.
+ */
+export function hasTrustedDirectApplicationIntent(
+  latestUserText: string,
+  requestedJobUrl: string
+) {
+  let requested: ParsedJobPostingUrl;
+  try {
+    requested = parseJobPostingUrl(requestedJobUrl);
+  } catch {
+    return false;
+  }
+
+  const supportedUrls = supportedUrlsInMessage(latestUserText);
+  // An apply verb next to multiple postings is ambiguous. Ask the user to
+  // choose one instead of allowing the model to select a URL on their behalf.
+  if (supportedUrls.length !== 1) return false;
+  const matching = supportedUrls.find(
+    ({ parsed }) => postingIdentity(parsed) === postingIdentity(requested)
+  );
+  if (!matching) return false;
+
+  const intentText = latestUserText.replace(MESSAGE_URL, " ");
+  if (DIRECT_APPLICATION_INTENT.test(intentText)) return true;
+
+  const trimmedMessage = latestUserText.trim();
+  return (
+    supportedUrls.length === 1 &&
+    trimmedMessage === matching.raw &&
+    isCanonicalApplyUrl(matching.raw, matching.parsed)
+  );
+}
+
+export function hasTrustedRecommendedApplicationIntent(latestUserText: string) {
+  const intentText = latestUserText.replace(MESSAGE_URL, " ");
+  return DIRECT_APPLICATION_INTENT.test(intentText);
+}
+
 export function createApplicationTools(context: AgentToolContext) {
   return {
-    startApplicationDraft: tool({
+    startRecommendedApplicationDraft: tool({
       description:
-        "Start a durable Greenhouse or Lever browser form-fill draft only after evaluateJobMatch returned a score strictly above 80. It fills through Next/Continue pages in shadow mode, pauses for missing or sensitive answers, and always pauses before final Submit for explicit user approval.",
-      inputSchema: startSchema,
-      execute: async (input) =>
+        "Start a durable application draft from a server-persisted recommendation. Pass only the evaluationId returned by an evaluated match. The server owns and verifies the job URL, resume version, content hash, freshness, and score strictly above 80; never supply or invent a score.",
+      inputSchema: recommendedApplicationSchema,
+      execute: async ({ evaluationId }) =>
         safeToolExecution(async () => {
-          if (input.matchScore <= APPLY_SCORE_THRESHOLD) {
+          if (!hasTrustedRecommendedApplicationIntent(context.latestUserText)) {
             return {
               started: false,
-              reason: `Match score must be strictly above ${APPLY_SCORE_THRESHOLD}.`
+              reason:
+                "Recommended application requires an explicit apply/fill request in the latest user message."
             };
           }
-          if (!context.startApplicationWorkflow) {
+          if (!context.startRecommendedApplicationWorkflow) {
             return {
               started: false,
               reason: "Application Workflow is not configured."
             };
           }
-          const runId = crypto.randomUUID();
-          const started = await context.startApplicationWorkflow({
-            runId,
-            userId: context.getResumeOwnerName?.() || "anonymous",
-            ownerName: context.getResumeOwnerName?.() || "anonymous",
-            ...input
-          });
+          const started =
+            await context.startRecommendedApplicationWorkflow(evaluationId);
           return {
             started: true,
             ...started,
@@ -85,9 +162,43 @@ export function createApplicationTools(context: AgentToolContext) {
           };
         }, "The application draft could not be started.")
     }),
+    startDirectApplicationDraft: tool({
+      description:
+        "Start a shadow-mode draft for an explicit user-directed official Lever or Greenhouse application URL. This direct path does not require a job evaluation or match score. Use it only when the latest user message explicitly asks to apply/fill that same URL, or consists solely of its canonical apply URL. It still pauses for missing answers, verification, and final submission approval.",
+      inputSchema: directApplicationSchema,
+      execute: async ({ jobUrl }) =>
+        safeToolExecution(async () => {
+          const posting = parseJobPostingUrl(jobUrl);
+          if (
+            !hasTrustedDirectApplicationIntent(context.latestUserText, jobUrl)
+          ) {
+            return {
+              started: false,
+              reason:
+                "Direct application requires an explicit apply/fill request containing this same supported ATS URL."
+            };
+          }
+          if (!context.startDirectApplicationWorkflow) {
+            return {
+              started: false,
+              reason: "Application Workflow is not configured."
+            };
+          }
+          const started = await context.startDirectApplicationWorkflow(
+            posting.applyUrl
+          );
+          return {
+            started: true,
+            ...started,
+            shadowMode: true,
+            message:
+              "The direct draft is running and will pause before final submission."
+          };
+        }, "The direct application draft could not be started.")
+    }),
     getApplicationStatus: tool({
       description:
-        "Read an existing application draft's current page, missing fields, errors, and whether final approval is required. Call this only with the runId returned by a successful startApplicationDraft call; a job URL is not a runId.",
+        "Read an existing application draft's current page, missing fields, errors, and whether final approval is required. Call this only with the runId returned by a successful recommended or direct start call; a job URL or evaluationId is not a runId.",
       inputSchema: runSchema,
       execute: async ({ runId }) =>
         safeToolExecution(async () => {

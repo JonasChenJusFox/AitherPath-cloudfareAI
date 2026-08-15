@@ -135,7 +135,8 @@ function normalizeJobs(
       location: clean(item.location),
       link,
       source: "linkedin",
-      description: clean(item.description) || undefined
+      description: clean(item.description) || undefined,
+      descriptionStatus: item.description ? "snippet" : "missing"
     });
     if (jobs.length >= 20) break;
   }
@@ -374,6 +375,7 @@ export async function searchLinkedInBrowserRun(
             title: anchor.textContent || "",
             location: card?.textContent || "",
             description: card?.textContent || "",
+            descriptionStatus: card?.textContent ? "snippet" : "missing",
             link: (anchor as HTMLAnchorElement).href
           };
         })

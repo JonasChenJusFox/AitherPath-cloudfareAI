@@ -564,7 +564,10 @@ export class FormFillWorkflow extends AgentWorkflow<
           answers = { ...answers, ...answer.payload.answers };
           await this.agent.workflowSaveApplicationAnswers(
             input.runId,
-            answer.payload.answers
+            answer.payload.answers,
+            waitingFields,
+            input.ownerName,
+            currentUrl
           );
           await this.agent.workflowUpdateApplication(input.runId, {
             status: "running",

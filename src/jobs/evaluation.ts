@@ -2,14 +2,30 @@ import type { JobSummary } from "./types";
 import { retrieveResumeContext } from "../resume/rag";
 import type { ResumeProfile } from "../resume/types";
 
+export type JobEvaluationStatus =
+  | "evaluated"
+  | "insufficient_job_content"
+  | "failed";
+
+export type JobEvaluationDecision = "apply" | "skip" | "unavailable";
+
 export type JobEvaluation = {
   job: JobSummary;
-  score: number;
-  decision: "apply" | "skip";
+  status: JobEvaluationStatus;
+  score: number | null;
+  decision: JobEvaluationDecision;
   matchedSkills: string[];
   missingSkills: string[];
   reason: string;
   evidence: string[];
+};
+
+export type JobContentAssessment = {
+  sufficient: boolean;
+  text: string;
+  characterCount: number;
+  wordCount: number;
+  reason?: string;
 };
 
 // The matching score is a recommendation signal, not an automatic application
@@ -17,8 +33,93 @@ export type JobEvaluation = {
 // for listing many unrelated skills when the role matches its core skills.
 export const APPLY_SCORE_THRESHOLD = 80;
 
+// Search-provider snippets are not complete job descriptions. Requiring both
+// a modest word count and character count prevents a title, teaser, or a few
+// keywords from being presented as a meaningful resume match score.
+export const MIN_JOB_DESCRIPTION_CHARACTERS = 180;
+export const MIN_JOB_DESCRIPTION_WORDS = 30;
+
 export function decisionForScore(score: number): "apply" | "skip" {
   return score > APPLY_SCORE_THRESHOLD ? "apply" : "skip";
+}
+
+function jobDescriptionText(value: string | undefined) {
+  return (value || "")
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;|&#160;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&quot;|&#34;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function assessJobContent(job: JobSummary): JobContentAssessment {
+  const text = jobDescriptionText(job.description);
+  const wordCount = text ? text.split(/\s+/).filter(Boolean).length : 0;
+  const characterCount = text.length;
+  const hasExplicitTruncationMarker =
+    /(?:\[\s*truncated\s*\]|\b(?:read|show)\s+more)\s*$/i.test(text) ||
+    (/(?:\.\.\.|…)\s*$/.test(text) &&
+      (wordCount < MIN_JOB_DESCRIPTION_WORDS * 2 ||
+        characterCount < MIN_JOB_DESCRIPTION_CHARACTERS * 2));
+
+  if (!text) {
+    return {
+      sufficient: false,
+      text,
+      characterCount,
+      wordCount,
+      reason: "The complete job description is missing."
+    };
+  }
+
+  if (hasExplicitTruncationMarker) {
+    return {
+      sufficient: false,
+      text,
+      characterCount,
+      wordCount,
+      reason: "The available job description appears to be truncated."
+    };
+  }
+
+  if (
+    characterCount < MIN_JOB_DESCRIPTION_CHARACTERS ||
+    wordCount < MIN_JOB_DESCRIPTION_WORDS
+  ) {
+    return {
+      sufficient: false,
+      text,
+      characterCount,
+      wordCount,
+      reason:
+        "The available job description is too short for a reliable resume match."
+    };
+  }
+
+  return { sufficient: true, text, characterCount, wordCount };
+}
+
+export function unavailableJobEvaluation(
+  job: JobSummary,
+  status: Exclude<JobEvaluationStatus, "evaluated">,
+  reason: string
+): JobEvaluation {
+  return {
+    job,
+    status,
+    score: null,
+    decision: "unavailable",
+    matchedSkills: [],
+    missingSkills: [],
+    reason,
+    evidence: []
+  };
 }
 
 function normalize(value: string) {
@@ -46,12 +147,18 @@ export async function evaluateJobMatch(
   profile: ResumeProfile,
   job: JobSummary
 ): Promise<JobEvaluation> {
-  const jobText = [
-    job.title,
-    job.company,
-    job.location,
-    job.description || ""
-  ].join(". ");
+  const content = assessJobContent(job);
+  if (!content.sufficient) {
+    return unavailableJobEvaluation(
+      job,
+      "insufficient_job_content",
+      `${content.reason} Resolve the full posting before calculating a score.`
+    );
+  }
+
+  const jobText = [job.title, job.company, job.location, content.text].join(
+    ". "
+  );
   const profileSkills = profile.skills
     .map((skill) => skill.name)
     .filter(Boolean);
@@ -122,6 +229,7 @@ export async function evaluateJobMatch(
 
   return {
     job,
+    status: "evaluated",
     score,
     decision,
     matchedSkills,

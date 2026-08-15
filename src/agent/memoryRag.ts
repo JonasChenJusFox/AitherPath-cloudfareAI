@@ -84,7 +84,8 @@ export async function retrieveRelevantMemories(
             : "",
         createdAt: 0,
         updatedAt:
-          typeof metadata.updatedAt === "number" ? metadata.updatedAt : 0
+          typeof metadata.updatedAt === "number" ? metadata.updatedAt : 0,
+        similarity: match.score
       }
     ];
   });

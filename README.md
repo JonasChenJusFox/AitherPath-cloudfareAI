@@ -93,18 +93,24 @@ PDF resume
 → Durable Object SQLite: resume_profiles (source of truth)
 → OpenAI Embeddings
 → Vectorize namespace: resume:google:<subject>
-→ searchJobs evaluations
+→ resolve the complete job posting
+→ server-persisted searchJobs evaluation
 → deterministic score and evidence
-→ Apply recommendation only when score > 80; otherwise Skip
+→ Apply recommendation only when an evaluated score > 80
 ```
 
-Logged-in users can select **Upload resume PDF** in the sidebar. The Worker parses the file, stores the structured profile, and indexes skills, projects, education, and experience. Job searches automatically include evaluations when a profile is available. The score is a recommendation gate only; the assistant never submits an application automatically.
+Logged-in users can select **Upload resume PDF** in the sidebar. The Worker parses the file, stores the structured profile, and indexes skills, projects, education, and experience. Job searches can include evaluations when a profile and a sufficiently complete job description are available. Missing or truncated descriptions are reported as `insufficient_job_content` with no score and an unavailable decision; they are never shown as a misleading `0/100` or Skip. A score of exactly 80 is Skip, while only a score strictly above 80 is an Apply recommendation. The score gates only the recommended-application path; it never authorizes a direct draft or final submission.
 
 The same flow is available to an authenticated client through `POST /api/resume/parse` with `{ fileData, mediaType, fileName }`, or through `GET/PUT /api/resume/profile` for an already structured profile. `MEMORY_INDEX` is shared with personal-memory RAG but isolated by Vectorize namespace.
 
 ### Approval-gated application workflow
 
-For a saved resume and a Greenhouse or Lever application URL, the agent can prepare an application only when the job evaluation score is strictly above 80:
+There are two separate entry paths for a saved resume and a supported Greenhouse or Lever application URL:
+
+- **Recommended application:** uses a fresh, server-persisted evaluation bound to the same user, resume version, job content, and application URL. Its score must be strictly above 80.
+- **Direct application:** starts only from the user's explicit request to fill/apply to that supported URL. It does not require a job description, evaluation, or score.
+
+Both paths create the same approval-gated shadow draft:
 
 ```text
 saved resume profile + original PDF in private R2
@@ -486,7 +492,8 @@ Available agent tools:
 - `listGoogleContacts`: lists Google Contacts
 - `saveSessionMemory`: saves an explicitly requested stable preference or goal
 - `scheduleMeetingWorkflow`: runs contact lookup → availability check → calendar creation → Gmail notification with durable retries
-- `startApplicationDraft`: starts a Greenhouse or Lever draft for an eligible job
+- `startRecommendedApplicationDraft`: starts a draft from a fresh, server-owned evaluation whose score is strictly above 80
+- `startDirectApplicationDraft`: starts a shadow-mode Greenhouse or Lever draft from the user's explicit request for the same official ATS URL, without requiring a score
 - `getApplicationStatus`: reads workflow progress and missing fields
 - `answerApplicationFields`: resumes a paused draft with user-confirmed answers
 - `approveApplicationSubmission`: performs the final submit only after explicit approval

@@ -51,5 +51,9 @@ export async function searchLinkedInBrowser(
       "LinkedIn browser service returned an invalid response.",
       502
     );
-  return (data.jobs || []).map((job) => ({ ...job, source: "linkedin" }));
+  return (data.jobs || []).map((job) => ({
+    ...job,
+    source: "linkedin",
+    descriptionStatus: job.description ? "snippet" : "missing"
+  }));
 }

@@ -1,10 +1,11 @@
 import type { PendingActionService } from "./pendingActions";
 import type { ScheduleMeetingWorkflowParams } from "../workflows/scheduleMeeting";
 import type { ResumeProfile } from "../resume/types";
+import type { JobSummary } from "../jobs/types";
+import type { PersistedJobEvaluation } from "../jobs/evaluationRecords";
 import type {
   ApplicationPageResult,
-  ApplicationRun,
-  FormFillWorkflowParams
+  ApplicationRun
 } from "../applications/types";
 
 export type ToolErrorCode =
@@ -35,6 +36,8 @@ export type MemoryEntry = {
   value: string;
   createdAt: number;
   updatedAt: number;
+  /** Vectorize similarity for retrieval results; absent for SQLite records. */
+  similarity?: number;
 };
 
 export type AgentToolContext = {
@@ -48,12 +51,16 @@ export type AgentToolContext = {
     profile: ResumeProfile,
     sourceName?: string
   ) => Promise<ResumeProfile>;
+  evaluateJob?: (job: JobSummary) => Promise<PersistedJobEvaluation>;
   getResumeOwnerName?: () => string;
   startMeetingWorkflow?: (
     params: ScheduleMeetingWorkflowParams
   ) => Promise<string>;
-  startApplicationWorkflow?: (
-    params: FormFillWorkflowParams
+  startRecommendedApplicationWorkflow?: (
+    evaluationId: string
+  ) => Promise<{ runId: string; workflowId: string }>;
+  startDirectApplicationWorkflow?: (
+    jobUrl: string
   ) => Promise<{ runId: string; workflowId: string }>;
   getApplicationStatus?: (runId: string) => Promise<{
     run: ApplicationRun;

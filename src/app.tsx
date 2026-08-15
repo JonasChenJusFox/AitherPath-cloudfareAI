@@ -22,6 +22,13 @@ import { Streamdown } from "streamdown";
 import { code } from "@streamdown/code";
 import { ApplicationInterruptPanel } from "./applications/ApplicationInterruptPanel";
 import {
+  directApplicationPrompt,
+  jobEvaluationPrompt,
+  parseJobToolResult,
+  recommendedApplicationPrompt,
+  type JobResultCard
+} from "./jobs/toolResultCards";
+import {
   PaperPlaneRightIcon,
   StopIcon,
   TrashIcon,
@@ -50,7 +57,17 @@ const USER_ID_KEY = "workinghelper_user_id";
 type ChatReview = {
   id: string;
   title: string;
+  createdAt?: number;
   updatedAt: number;
+};
+
+type AccountChatsPayload = {
+  success?: boolean;
+  data?: {
+    review?: ChatReview;
+    reviews?: ChatReview[];
+  };
+  error?: { message?: string };
 };
 
 type GmailStatus = {
@@ -123,6 +140,23 @@ function createReviewTitle(text: string) {
   const clean = text.replace(/\s+/g, " ").trim();
   if (!clean) return "Image chat";
   return clean.length > 48 ? `${clean.slice(0, 45)}...` : clean;
+}
+
+async function accountChatsRequest(path = "", init?: RequestInit) {
+  const headers = new Headers(init?.headers);
+  if (init?.body) headers.set("Content-Type", "application/json");
+  const response = await fetch(`/api/chats${path}`, {
+    cache: "no-store",
+    ...init,
+    headers
+  });
+  const payload = (await response
+    .json()
+    .catch(() => ({}))) as AccountChatsPayload;
+  if (!response.ok || !payload.data) {
+    throw new Error(payload.error?.message || "Unable to load account chats.");
+  }
+  return payload.data;
 }
 
 function createAttachment(file: File): Attachment {
@@ -297,14 +331,147 @@ function getApprovalActionLabel(toolName: string) {
   return "external action";
 }
 
+function rawToolResult(output: unknown) {
+  const formatted = JSON.stringify(output, null, 2);
+  return formatted === undefined ? String(output) : formatted;
+}
+
+function JobEvaluationCard({
+  card,
+  disabled,
+  onPrompt
+}: {
+  card: JobResultCard;
+  disabled: boolean;
+  onPrompt: (prompt: string) => void;
+}) {
+  const recommendedPrompt = recommendedApplicationPrompt(card);
+  const directPrompt = directApplicationPrompt(card);
+  const evaluationPrompt = jobEvaluationPrompt(card);
+  const statusLabel =
+    card.status === "evaluated"
+      ? "Evaluated"
+      : card.status === "insufficient_job_content"
+        ? "Insufficient job content"
+        : card.status === "unavailable"
+          ? "Evaluation unavailable"
+          : "Not evaluated";
+  const recommendationLabel =
+    card.recommendation === "recommended"
+      ? "Apply recommended"
+      : card.recommendation === "skip"
+        ? "Skip recommendation"
+        : card.recommendation === "unavailable"
+          ? "Unable to score"
+          : "View match before applying";
+
+  return (
+    <article className="rounded-xl border border-kumo-line bg-kumo-base p-3">
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div className="min-w-0">
+          <h3 className="font-semibold text-kumo-default break-words">
+            {card.title}
+          </h3>
+          <p className="text-sm text-kumo-inactive break-words">
+            {card.company} · {card.location}
+          </p>
+        </div>
+        {card.source && <Badge variant="secondary">{card.source}</Badge>}
+      </div>
+
+      <section className="mt-3 rounded-lg bg-kumo-control px-3 py-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-xs font-medium uppercase tracking-wide text-kumo-inactive">
+            Evaluation status
+          </span>
+          <Badge variant="secondary">{statusLabel}</Badge>
+        </div>
+        {card.score !== null && (
+          <p className="mt-1 text-sm font-semibold text-kumo-default">
+            Match score: {card.score}/100
+          </p>
+        )}
+        <p className="mt-1 text-sm font-medium text-kumo-default">
+          {recommendationLabel}
+        </p>
+        {card.reason && (
+          <p className="mt-1 text-xs text-kumo-inactive">{card.reason}</p>
+        )}
+        {card.matchedSkills.length > 0 && (
+          <p className="mt-1 text-xs text-kumo-inactive">
+            Matched: {card.matchedSkills.slice(0, 6).join(", ")}
+          </p>
+        )}
+      </section>
+
+      <section className="mt-3">
+        <p className="mb-2 text-xs font-medium uppercase tracking-wide text-kumo-inactive">
+          Application actions
+        </p>
+        <div className="flex flex-wrap gap-2">
+          {card.recommendation === "recommended" && recommendedPrompt && (
+            <button
+              type="button"
+              disabled={disabled}
+              onClick={() => onPrompt(recommendedPrompt)}
+              className="rounded-lg bg-kumo-brand px-3 py-2 text-sm font-medium text-white disabled:opacity-50"
+            >
+              Apply recommended job
+            </button>
+          )}
+          {card.recommendation !== "recommended" && directPrompt && (
+            <button
+              type="button"
+              disabled={disabled}
+              onClick={() => onPrompt(directPrompt)}
+              className="rounded-lg border border-kumo-line px-3 py-2 text-sm font-medium text-kumo-default disabled:opacity-50"
+            >
+              Direct apply
+            </button>
+          )}
+          {card.status === "not_evaluated" && evaluationPrompt && (
+            <button
+              type="button"
+              disabled={disabled}
+              onClick={() => onPrompt(evaluationPrompt)}
+              className="rounded-lg border border-kumo-line px-3 py-2 text-sm font-medium text-kumo-default disabled:opacity-50"
+            >
+              View Match
+            </button>
+          )}
+          {card.viewUrl && (
+            <a
+              href={card.viewUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="rounded-lg px-3 py-2 text-sm font-medium text-kumo-brand underline-offset-2 hover:underline"
+            >
+              View posting
+            </a>
+          )}
+        </div>
+        {!recommendedPrompt &&
+          card.recommendation === "recommended" &&
+          !directPrompt && (
+            <p className="text-xs text-kumo-inactive">
+              No verified official application URL is available yet.
+            </p>
+          )}
+      </section>
+    </article>
+  );
+}
+
 function ToolPartView({
   part,
   disabled,
-  onApproval
+  onApproval,
+  onPrompt
 }: {
   part: UIMessage["parts"][number];
   disabled: boolean;
   onApproval: (id: string, approved: boolean) => void;
+  onPrompt: (prompt: string) => void;
 }) {
   if (!isToolUIPart(part)) return null;
   const toolName = getToolName(part);
@@ -395,11 +562,11 @@ function ToolPartView({
     );
   }
 
-  // Show the raw tool result while Week 1 is still focused on understanding the data flow.
   if (part.state === "output-available") {
+    const jobResult = parseJobToolResult(toolName, part.output, part.input);
     return (
       <div className="flex justify-start">
-        <Surface className="max-w-[85%] px-4 py-2.5 rounded-xl ring ring-kumo-line">
+        <Surface className="max-w-[95%] px-4 py-2.5 rounded-xl ring ring-kumo-line">
           <div className="flex items-center gap-2 mb-1">
             <GearIcon size={14} className="text-kumo-inactive" />
             <Text size="xs" variant="secondary" bold>
@@ -407,11 +574,31 @@ function ToolPartView({
             </Text>
             <Badge variant="secondary">Done</Badge>
           </div>
-          <div className="font-mono">
-            <Text size="xs" variant="secondary">
-              {JSON.stringify(part.output, null, 2)}
-            </Text>
-          </div>
+          {jobResult && jobResult.summaryReason && (
+            <p className="mb-2 text-xs text-kumo-inactive">
+              {jobResult.summaryReason}
+            </p>
+          )}
+          {jobResult && jobResult.cards.length > 0 && (
+            <div className="mt-3 space-y-3">
+              {jobResult.cards.map((card, index) => (
+                <JobEvaluationCard
+                  key={`${card.evaluationId || card.viewUrl || card.title}-${index}`}
+                  card={card}
+                  disabled={disabled}
+                  onPrompt={onPrompt}
+                />
+              ))}
+            </div>
+          )}
+          <details className="mt-3 rounded-lg border border-kumo-line px-3 py-2">
+            <summary className="cursor-pointer text-xs font-medium text-kumo-inactive">
+              Raw tool result
+            </summary>
+            <pre className="mt-2 max-h-72 overflow-auto whitespace-pre-wrap break-words font-mono text-xs text-kumo-inactive">
+              {rawToolResult(part.output)}
+            </pre>
+          </details>
         </Surface>
       </div>
     );
@@ -437,10 +624,14 @@ function ToolPartView({
 
 function Chat({
   agentName,
+  accountChat,
+  chatId,
   onMessageSent,
   onOpenSidebar
 }: {
   agentName: string;
+  accountChat: boolean;
+  chatId: string;
   onMessageSent: (text: string) => void;
   onOpenSidebar: () => void;
 }) {
@@ -455,7 +646,9 @@ function Chat({
 
   const agent = useAgent<ChatAgent>({
     agent: "ChatAgent",
-    name: agentName,
+    ...(accountChat
+      ? { basePath: "api/account-chat", query: { chatId } }
+      : { name: agentName }),
     onOpen: useCallback(() => setConnected(true), []),
     onClose: useCallback(() => setConnected(false), []),
     onError: useCallback(
@@ -478,18 +671,18 @@ function Chat({
 
   const syncAgentAuth = useCallback(async () => {
     try {
-      await fetch(
-        `/api/agent/auth-sync?name=${encodeURIComponent(agentName)}`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({})
-        }
-      );
+      const endpoint = accountChat
+        ? `/api/account-chat/auth-sync?chatId=${encodeURIComponent(chatId)}`
+        : `/api/agent/auth-sync?name=${encodeURIComponent(agentName)}`;
+      await fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({})
+      });
     } catch (error) {
       console.error("Failed to sync agent auth:", error);
     }
-  }, [agentName]);
+  }, [accountChat, agentName, chatId]);
 
   const sendTextPrompt = useCallback(
     async (text: string) => {
@@ -772,6 +965,7 @@ function Chat({
                     part={part}
                     disabled={isStreaming}
                     onApproval={respondToApproval}
+                    onPrompt={sendTextPrompt}
                   />
                 ))}
 
@@ -1189,6 +1383,11 @@ export default function App() {
   const [userId] = useState(getOrCreateUserId);
   const [reviews, setReviews] = useState(() => loadChatReviews(userId));
   const [activeChatId, setActiveChatId] = useState(() => reviews[0].id);
+  const [chatDirectoryReady, setChatDirectoryReady] = useState(true);
+  const [accountChatsLoaded, setAccountChatsLoaded] = useState(false);
+  const [chatDirectoryError, setChatDirectoryError] = useState<string | null>(
+    null
+  );
   const [gmailStatus, setGmailStatus] = useState<GmailStatus>({
     configured: false,
     connected: false
@@ -1309,8 +1508,34 @@ export default function App() {
   }, [entryMode, refreshLinkedInStatus]);
 
   useEffect(() => {
-    saveChatReviews(userId, reviews);
-  }, [userId, reviews]);
+    if (!gmailStatus.connected) saveChatReviews(userId, reviews);
+  }, [gmailStatus.connected, userId, reviews]);
+
+  const loadAccountChats = useCallback(async () => {
+    setChatDirectoryReady(false);
+    setAccountChatsLoaded(false);
+    setChatDirectoryError(null);
+    try {
+      const data = await accountChatsRequest();
+      const accountReviews = data.reviews || [];
+      if (accountReviews.length === 0) {
+        throw new Error("The account chat directory is empty.");
+      }
+      setReviews(accountReviews);
+      setActiveChatId((current) =>
+        accountReviews.some((review) => review.id === current)
+          ? current
+          : accountReviews[0].id
+      );
+      setAccountChatsLoaded(true);
+    } catch (error) {
+      setChatDirectoryError(
+        error instanceof Error ? error.message : "Unable to load account chats."
+      );
+    } finally {
+      setChatDirectoryReady(true);
+    }
+  }, []);
 
   const refreshGmailStatus = useCallback(async () => {
     try {
@@ -1318,11 +1543,21 @@ export default function App() {
       if (!response.ok) return;
       const status = (await response.json()) as GmailStatus;
       setGmailStatus(status);
-      if (status.connected) setEntryMode("chat");
+      if (status.connected) {
+        setEntryMode("chat");
+        await loadAccountChats();
+      } else {
+        const anonymousReviews = loadChatReviews(userId);
+        setReviews(anonymousReviews);
+        setActiveChatId(anonymousReviews[0].id);
+        setChatDirectoryReady(true);
+        setAccountChatsLoaded(false);
+        setChatDirectoryError(null);
+      }
     } catch (error) {
       console.error("Failed to load Gmail status:", error);
     }
-  }, []);
+  }, [loadAccountChats, userId]);
 
   useEffect(() => {
     refreshGmailStatus();
@@ -1342,8 +1577,14 @@ export default function App() {
       connected: false,
       email: undefined
     }));
+    const anonymousReviews = loadChatReviews(userId);
+    setReviews(anonymousReviews);
+    setActiveChatId(anonymousReviews[0].id);
+    setChatDirectoryReady(true);
+    setAccountChatsLoaded(false);
+    setChatDirectoryError(null);
     setEntryMode("welcome");
-  }, []);
+  }, [userId]);
 
   const uploadResume = useCallback(
     async (file: File) => {
@@ -1384,13 +1625,38 @@ export default function App() {
     [gmailStatus.connected]
   );
 
-  const createNewChat = useCallback(() => {
+  const createNewChat = useCallback(async () => {
+    if (gmailStatus.connected) {
+      try {
+        const data = await accountChatsRequest("", {
+          method: "POST",
+          body: JSON.stringify({ title: "New chat" })
+        });
+        if (!data.review) throw new Error("Unable to create account chat.");
+        setReviews((current) => [
+          data.review!,
+          ...current.filter((review) => review.id !== data.review!.id)
+        ]);
+        setActiveChatId(data.review.id);
+        setEditingChatId(null);
+        setMobileSidebarOpen(false);
+        setChatDirectoryError(null);
+      } catch (error) {
+        setChatDirectoryError(
+          error instanceof Error
+            ? error.message
+            : "Unable to create account chat."
+        );
+      }
+      return;
+    }
+
     const review = createEmptyReview();
     setReviews((current) => [review, ...current].slice(0, CHAT_REVIEW_LIMIT));
     setActiveChatId(review.id);
     setEditingChatId(null);
     setMobileSidebarOpen(false);
-  }, []);
+  }, [gmailStatus.connected]);
 
   const selectChat = useCallback((chatId: string) => {
     setActiveChatId(chatId);
@@ -1407,7 +1673,7 @@ export default function App() {
     setEditingTitle("");
   }, []);
 
-  const saveEditingReview = useCallback(() => {
+  const saveEditingReview = useCallback(async () => {
     if (!editingChatId) return;
 
     const title = editingTitle.replace(/\s+/g, " ").trim();
@@ -1416,18 +1682,68 @@ export default function App() {
       return;
     }
 
-    setReviews((current) =>
-      current.map((review) =>
-        review.id === editingChatId
-          ? { ...review, title, updatedAt: Date.now() }
-          : review
-      )
-    );
+    if (gmailStatus.connected) {
+      try {
+        const data = await accountChatsRequest(
+          `/${encodeURIComponent(editingChatId)}`,
+          { method: "PATCH", body: JSON.stringify({ title }) }
+        );
+        if (!data.review) throw new Error("Unable to rename account chat.");
+        setReviews((current) => [
+          data.review!,
+          ...current.filter((review) => review.id !== data.review!.id)
+        ]);
+        setChatDirectoryError(null);
+      } catch (error) {
+        setChatDirectoryError(
+          error instanceof Error
+            ? error.message
+            : "Unable to rename account chat."
+        );
+      }
+    } else {
+      setReviews((current) =>
+        current.map((review) =>
+          review.id === editingChatId
+            ? { ...review, title, updatedAt: Date.now() }
+            : review
+        )
+      );
+    }
     cancelEditingReview();
-  }, [cancelEditingReview, editingChatId, editingTitle]);
+  }, [cancelEditingReview, editingChatId, editingTitle, gmailStatus.connected]);
 
   const deleteReview = useCallback(
-    (reviewId: string) => {
+    async (reviewId: string) => {
+      if (gmailStatus.connected) {
+        try {
+          const data = await accountChatsRequest(
+            `/${encodeURIComponent(reviewId)}`,
+            { method: "DELETE" }
+          );
+          const remaining = data.reviews || [];
+          if (remaining.length === 0) {
+            throw new Error("Unable to update the account chat directory.");
+          }
+          setReviews(remaining);
+          setActiveChatId((current) =>
+            current === reviewId ||
+            !remaining.some((review) => review.id === current)
+              ? remaining[0].id
+              : current
+          );
+          setChatDirectoryError(null);
+        } catch (error) {
+          setChatDirectoryError(
+            error instanceof Error
+              ? error.message
+              : "Unable to delete account chat."
+          );
+        }
+        if (editingChatId === reviewId) cancelEditingReview();
+        return;
+      }
+
       setReviews((current) => {
         const remaining = current.filter((review) => review.id !== reviewId);
 
@@ -1448,29 +1764,58 @@ export default function App() {
         cancelEditingReview();
       }
     },
-    [activeChatId, cancelEditingReview, editingChatId]
+    [activeChatId, cancelEditingReview, editingChatId, gmailStatus.connected]
   );
 
   const updateActiveReview = useCallback(
     (text: string) => {
+      const now = Date.now();
+      const generatedTitle = createReviewTitle(text);
+      const existing = reviews.find((review) => review.id === activeChatId);
+      const title =
+        existing?.title === "New chat"
+          ? generatedTitle
+          : existing?.title || generatedTitle;
+
       setReviews((current) => {
-        const now = Date.now();
-        const title = createReviewTitle(text);
-        const existing = current.find((review) => review.id === activeChatId);
         const updated = {
           id: activeChatId,
-          title:
-            existing?.title === "New chat" ? title : existing?.title || title,
+          title,
           updatedAt: now
         };
 
-        return [
+        const next = [
           updated,
           ...current.filter((review) => review.id !== activeChatId)
-        ].slice(0, CHAT_REVIEW_LIMIT);
+        ];
+        return gmailStatus.connected ? next : next.slice(0, CHAT_REVIEW_LIMIT);
       });
+
+      if (gmailStatus.connected) {
+        void accountChatsRequest(`/${encodeURIComponent(activeChatId)}`, {
+          method: "PATCH",
+          body: JSON.stringify({
+            ...(existing?.title === "New chat" ? { title } : {})
+          })
+        })
+          .then((data) => {
+            if (!data.review) return;
+            setReviews((current) => [
+              data.review!,
+              ...current.filter((review) => review.id !== data.review!.id)
+            ]);
+            setChatDirectoryError(null);
+          })
+          .catch((error: unknown) => {
+            setChatDirectoryError(
+              error instanceof Error
+                ? error.message
+                : "Unable to update account chat."
+            );
+          });
+      }
     },
-    [activeChatId]
+    [activeChatId, gmailStatus.connected, reviews]
   );
 
   const agentName = `${userId}:${activeChatId}`;
@@ -1486,6 +1831,34 @@ export default function App() {
         }}
         onAnonymousLogin={() => setEntryMode("chat")}
       />
+    );
+  }
+
+  if (gmailStatus.connected && !accountChatsLoaded) {
+    return (
+      <main className="flex h-screen items-center justify-center bg-kumo-elevated p-6">
+        <Surface className="w-full max-w-md rounded-2xl p-6 text-center ring ring-kumo-line">
+          <Text bold as="h1" size="lg">
+            {chatDirectoryReady
+              ? "Unable to load account chats"
+              : "Loading account chats..."}
+          </Text>
+          {chatDirectoryError && (
+            <div className="mt-3">
+              <Text variant="secondary">{chatDirectoryError}</Text>
+            </div>
+          )}
+          {chatDirectoryReady && (
+            <Button
+              variant="primary"
+              className="mt-5 w-full justify-center"
+              onClick={() => void loadAccountChats()}
+            >
+              Retry
+            </Button>
+          )}
+        </Surface>
+      </main>
     );
   }
 
@@ -1571,6 +1944,8 @@ export default function App() {
         <Chat
           key={`${activeChatId}:${gmailConnectionKey}`}
           agentName={agentName}
+          accountChat={gmailStatus.connected}
+          chatId={activeChatId}
           onMessageSent={updateActiveReview}
           onOpenSidebar={() => setMobileSidebarOpen(true)}
         />

@@ -24,13 +24,14 @@ interface __BaseEnv_Env {
 	LINKEDIN_BROWSER_SEARCH_URL?: string;
 	LINKEDIN_BROWSER_API_TOKEN?: string;
 	ChatAgent: DurableObjectNamespace<import("./src/server").ChatAgent>;
+	ChatDirectory: DurableObjectNamespace<import("./src/chat/accountChats").ChatDirectory>;
 	SCHEDULE_MEETING_WORKFLOW: Workflow<Parameters<import("./src/server").ScheduleMeetingWorkflow['run']>[0]['payload']>;
 	FORM_FILL_WORKFLOW: Workflow<Parameters<import("./src/server").FormFillWorkflow['run']>[0]['payload']>;
 }
 declare namespace Cloudflare {
 	interface GlobalProps {
 		mainModule: typeof import("./src/server");
-		durableNamespaces: "ChatAgent";
+		durableNamespaces: "ChatAgent" | "ChatDirectory";
 	}
 	interface Env extends __BaseEnv_Env {}
 }

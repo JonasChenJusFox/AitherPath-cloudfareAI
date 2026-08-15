@@ -32,6 +32,31 @@ const RULES: Rule[] = [
   { key: "links.portfolio", pattern: /portfolio|personal\s*(site|website)/i },
   { key: "resume.file", pattern: /resume|curriculum\s+vitae|\bcv\b/i },
   {
+    key: "education.startDate",
+    pattern: /education.*start|start.*education|school.*start/i
+  },
+  {
+    key: "education.endDate",
+    pattern: /graduation|education.*end|end.*education|school.*end/i
+  },
+  {
+    key: "education.school",
+    pattern: /school|university|college|educational\s+institution/i
+  },
+  { key: "education.degree", pattern: /degree|qualification/i },
+  {
+    key: "education.field",
+    pattern: /field\s+of\s+study|major|discipline/i
+  },
+  {
+    key: "work.currentCompany",
+    pattern: /current\s+(company|employer)|company\s+name/i
+  },
+  {
+    key: "work.currentTitle",
+    pattern: /current\s+(job\s+)?title|current\s+position/i
+  },
+  {
     key: "work.requiresSponsorship",
     pattern: /sponsor|sponsorship/i,
     sensitive: true
@@ -41,8 +66,41 @@ const RULES: Rule[] = [
     pattern: /authorized|authorization|eligible\s+to\s+work/i,
     sensitive: true
   },
-  { key: "work.salary", pattern: /salary|compensation|pay\s+expectation/i },
-  { key: "work.remotePreference", pattern: /remote|work\s+arrangement/i }
+  {
+    key: "work.salary",
+    pattern: /salary|compensation|pay\s+expectation/i,
+    sensitive: true
+  },
+  { key: "work.remotePreference", pattern: /remote|work\s+arrangement/i },
+  {
+    key: "preferences.favoriteProgrammingLanguageReason",
+    pattern:
+      /why.*favou?rite\s+programming\s+language|favou?rite\s+programming\s+language.*(?:why|reason)/i
+  },
+  {
+    key: "preferences.favoriteProgrammingLanguage",
+    pattern: /favou?rite\s+programming\s+language/i
+  },
+  {
+    key: "demographics.gender",
+    pattern: /gender|gender\s+identity/i,
+    sensitive: true
+  },
+  {
+    key: "demographics.raceEthnicity",
+    pattern: /race|racial|ethnicity|ethnic\s+background/i,
+    sensitive: true
+  },
+  {
+    key: "demographics.disabilityStatus",
+    pattern: /disability|disabled|self.identif(?:y|ication).*disab/i,
+    sensitive: true
+  },
+  {
+    key: "demographics.veteranStatus",
+    pattern: /veteran|military\s+status/i,
+    sensitive: true
+  }
 ];
 
 function fieldText(field: FormFieldDescriptor) {
@@ -143,10 +201,23 @@ export const ALLOWED_PROFILE_KEYS: CanonicalProfileKey[] = [
   "links.linkedin",
   "links.github",
   "links.portfolio",
+  "education.school",
+  "education.degree",
+  "education.field",
+  "education.startDate",
+  "education.endDate",
+  "work.currentCompany",
+  "work.currentTitle",
   "work.authorization",
   "work.requiresSponsorship",
   "work.salary",
   "work.remotePreference",
+  "preferences.favoriteProgrammingLanguage",
+  "preferences.favoriteProgrammingLanguageReason",
+  "demographics.gender",
+  "demographics.raceEthnicity",
+  "demographics.disabilityStatus",
+  "demographics.veteranStatus",
   "resume.file"
 ];
 

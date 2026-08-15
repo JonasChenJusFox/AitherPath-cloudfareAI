@@ -2,6 +2,15 @@ import type { ResumeProfile } from "../resume/types";
 
 export type AtsKind = "greenhouse" | "lever" | "generic";
 
+export type ApplicationInitiationType = "recommended" | "user_direct" | "demo";
+
+export type ApplicationEvaluationStatus =
+  | "not_evaluated"
+  | "resolving"
+  | "evaluated"
+  | "insufficient_job_content"
+  | "failed";
+
 export type ApplicationStatus =
   | "created"
   | "running"
@@ -29,10 +38,23 @@ export type CanonicalProfileKey =
   | "links.linkedin"
   | "links.github"
   | "links.portfolio"
+  | "education.school"
+  | "education.degree"
+  | "education.field"
+  | "education.startDate"
+  | "education.endDate"
+  | "work.currentCompany"
+  | "work.currentTitle"
   | "work.authorization"
   | "work.requiresSponsorship"
   | "work.salary"
   | "work.remotePreference"
+  | "preferences.favoriteProgrammingLanguage"
+  | "preferences.favoriteProgrammingLanguageReason"
+  | "demographics.gender"
+  | "demographics.raceEthnicity"
+  | "demographics.disabilityStatus"
+  | "demographics.veteranStatus"
   | "resume.file";
 
 export type ApplicantProfile = {
@@ -55,16 +77,36 @@ export type ApplicantProfile = {
     github?: string;
     portfolio?: string;
   };
+  education: {
+    school?: string;
+    degree?: string;
+    field?: string;
+    startDate?: string;
+    endDate?: string;
+  };
   work: {
+    currentCompany?: string;
+    currentTitle?: string;
     authorization?: string;
     requiresSponsorship?: string;
     salary?: string;
     remotePreference?: string;
   };
+  preferences: {
+    favoriteProgrammingLanguage?: string;
+    favoriteProgrammingLanguageReason?: string;
+  };
+  demographics: {
+    gender?: string;
+    raceEthnicity?: string;
+    disabilityStatus?: string;
+    veteranStatus?: string;
+  };
   resumeFile?: {
     key: string;
     name: string;
     mediaType: "application/pdf";
+    contentHash?: string;
   };
   resume: ResumeProfile;
 };
@@ -97,6 +139,30 @@ export type FieldMapping = {
   evidence: string[];
 };
 
+/**
+ * A value the user supplied for an application question and explicitly chose
+ * to reuse. Storage implementations must keep this scoped to the authenticated
+ * profile owner; a transient form field id is intentionally not the identity.
+ */
+export type SavedApplicationAnswer = {
+  answerId: string;
+  canonicalKey: CanonicalProfileKey | null;
+  question: string;
+  normalizedQuestion: string;
+  value: string;
+  sensitive: boolean;
+  userConfirmed: true;
+  reusable: true;
+  sourceOrigin?: string;
+  createdAt: number;
+  updatedAt: number;
+};
+
+export type SavedAnswerCandidate = SavedApplicationAnswer & {
+  /** Similarity supplied by the RAG retrieval layer, in the range 0..1. */
+  similarity?: number;
+};
+
 export type ResolvedField = {
   descriptor: FormFieldDescriptor;
   mapping: FieldMapping;
@@ -107,6 +173,12 @@ export type ApplicationWaitingField = {
   fieldId: string;
   label: string;
   reason: string;
+  /** Internal semantic identity used to save/retrieve a confirmed answer. */
+  canonicalKey?: CanonicalProfileKey | null;
+  /** Sensitive answers require exact-key reuse; fuzzy RAG reuse is forbidden. */
+  sensitive?: boolean;
+  /** Bounded form question text, never an inferred answer. */
+  question?: string;
   inputType?:
     | "text"
     | "textarea"
@@ -161,7 +233,12 @@ export type ApplicationRun = {
   jobUrl: string;
   jobTitle: string;
   company: string;
-  matchScore: number;
+  /** Present only when this run is bound to a trusted server evaluation. */
+  matchScore?: number;
+  evaluationId?: string;
+  evaluationStatus: ApplicationEvaluationStatus;
+  initiationType: ApplicationInitiationType;
+  jobId?: string;
   ats: AtsKind;
   status: ApplicationStatus;
   currentPage: number;
@@ -180,7 +257,12 @@ export type FormFillWorkflowParams = {
   jobUrl: string;
   jobTitle: string;
   company: string;
-  matchScore: number;
+  /** Legacy compatibility value; never use this field as authorization. */
+  matchScore?: number;
+  evaluationId?: string;
+  evaluationStatus: ApplicationEvaluationStatus;
+  initiationType: ApplicationInitiationType;
+  jobId?: string;
 };
 
 export const MAX_APPLICATION_PAGES = 15;

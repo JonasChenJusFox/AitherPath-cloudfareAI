@@ -7,12 +7,35 @@ import {
   normalizeError
 } from "../utils/api";
 
-function applicationPath(pathname: string) {
+type ApplicationRoute = {
+  runId: string | null;
+  action:
+    | "demo"
+    | "answers"
+    | "approve"
+    | "cancel"
+    | "takeover"
+    | "takeover-complete"
+    | "retry"
+    | null;
+  entrypoint: "collection" | "direct" | "recommended" | null;
+};
+
+function applicationPath(pathname: string): ApplicationRoute | null {
+  if (pathname === "/api/applications") {
+    return { runId: null, action: null, entrypoint: "collection" };
+  }
   if (pathname === "/api/applications/demo") {
-    return { runId: null, action: "demo" as const };
+    return { runId: null, action: "demo", entrypoint: null };
+  }
+  if (pathname === "/api/applications/direct") {
+    return { runId: null, action: null, entrypoint: "direct" };
+  }
+  if (pathname === "/api/applications/recommended") {
+    return { runId: null, action: null, entrypoint: "recommended" };
   }
   const match = pathname.match(
-    /^\/api\/applications(?:\/([^/]+))?(?:\/(answers|approve|cancel|takeover|takeover-complete|retry))?$/
+    /^\/api\/applications\/([^/]+)(?:\/(answers|approve|cancel|takeover|takeover-complete|retry))?$/
   );
   let runId: string | null = null;
   if (match?.[1]) {
@@ -29,7 +52,8 @@ function applicationPath(pathname: string) {
   return match
     ? {
         runId,
-        action: match[2] || null
+        action: (match[2] as ApplicationRoute["action"]) || null,
+        entrypoint: null
       }
     : null;
 }
@@ -61,6 +85,34 @@ export async function handleApplicationRoutes(request: Request, env: Env) {
           403
         );
       }
+    }
+    if (route.entrypoint === "collection" && request.method !== "GET") {
+      throw new ApiError(
+        "VALIDATION_ERROR",
+        "Start an application through the direct or recommended endpoint.",
+        405
+      );
+    }
+    if (
+      (route.entrypoint === "direct" || route.entrypoint === "recommended") &&
+      request.method !== "POST"
+    ) {
+      throw new ApiError(
+        "VALIDATION_ERROR",
+        "Application start endpoints require POST.",
+        405
+      );
+    }
+    if (route.entrypoint === "direct" || route.entrypoint === "recommended") {
+      // The UI starts both paths by sending an explicit chat message. Only the
+      // Agent's internal tool call has trusted latest-user-message context.
+      // A public POST body cannot prove user intent, so never proxy it into the
+      // application Durable Object as an authorization decision.
+      throw new ApiError(
+        "VALIDATION_ERROR",
+        "Start this application from the Apply action in the authenticated Agent chat.",
+        405
+      );
     }
     const session = await getGoogleSession(request, env);
     if (!session) {

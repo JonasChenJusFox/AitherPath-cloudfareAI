@@ -1,7 +1,13 @@
 import { ApiError } from "../utils/api";
+import { retrieveRelevantMemories } from "../agent/memoryRag";
 import { detectHumanChallenge } from "./challenge";
 import { mapFormFields } from "./fieldMapper";
-import { profileValue } from "./profile";
+import { isExplicitPermanentProfileKey, profileValue } from "./profile";
+import {
+  applicationQuestionText,
+  parseSavedAnswerMemory,
+  selectSavedAnswer
+} from "./savedAnswers";
 import type {
   ApplicantProfile,
   ApplicationPageResult,
@@ -9,7 +15,8 @@ import type {
   AtsKind,
   FieldMapping,
   FormFieldDescriptor,
-  ResolvedField
+  ResolvedField,
+  SavedAnswerCandidate
 } from "./types";
 
 type Browser = Awaited<
@@ -21,7 +28,11 @@ export type BrowserStepInput = {
   url: string;
   pageIndex: number;
   profile: ApplicantProfile;
+  /** Authenticated account partition used for semantic answer retrieval. */
+  ownerName?: string;
   answers?: Record<string, string>;
+  /** RAG candidates scoped to this authenticated user. */
+  savedAnswerCandidates?: SavedAnswerCandidate[];
   browserSessionId?: string;
   advance?: boolean;
   submitApproved?: boolean;
@@ -120,12 +131,12 @@ export function isAllowedApplicationUrl(value: string) {
     ) {
       return true;
     }
-    return (
-      hostname === "greenhouse.io" ||
-      hostname.endsWith(".greenhouse.io") ||
-      hostname === "lever.co" ||
-      hostname.endsWith(".lever.co")
-    );
+    return new Set([
+      "boards.greenhouse.io",
+      "job-boards.greenhouse.io",
+      "jobs.lever.co",
+      "jobs.eu.lever.co"
+    ]).has(hostname);
   } catch {
     return false;
   }
@@ -352,7 +363,7 @@ function waitingInputType(
 }
 
 export function isCustomScreeningField(field: ResolvedField) {
-  if (field.mapping.valueSource === "saved_answer" && field.value?.trim()) {
+  if (hasExplicitVerifiedValue(field)) {
     return false;
   }
   const text = [
@@ -378,20 +389,31 @@ export function isCustomScreeningField(field: ResolvedField) {
   );
 }
 
+function hasExplicitVerifiedValue(field: ResolvedField) {
+  if (!field.value?.trim()) return false;
+  if (field.mapping.valueSource === "saved_answer") return true;
+  return (
+    field.mapping.valueSource === "profile" &&
+    isExplicitPermanentProfileKey(field.mapping.canonicalKey)
+  );
+}
+
 /**
- * Resolves a field with explicit user answers taking precedence over both the
- * model's confidence and the stored profile. A non-empty user answer is a
- * verified value for this exact stable field id.
+ * Resolves a field in this order: current-run answer, structured resume or
+ * exact permanent profile, reusable historical answer, then missing/HITL.
+ * Sensitive permanent-profile values are safe here because profile.ts only
+ * exposes them from dedicated exact keys and never from inferred text.
  */
 export function resolveApplicationField(
   descriptor: FormFieldDescriptor,
   mapping: FieldMapping,
-  suppliedAnswer: string | undefined,
-  profileFieldValue: string | undefined
+  currentAnswer: string | undefined,
+  profileFieldValue: string | undefined,
+  historicalAnswer?: string
 ): ResolvedField {
   const supplied =
-    typeof suppliedAnswer === "string" && suppliedAnswer.trim().length > 0
-      ? suppliedAnswer.trim()
+    typeof currentAnswer === "string" && currentAnswer.trim().length > 0
+      ? currentAnswer.trim()
       : undefined;
   if (supplied !== undefined) {
     return {
@@ -406,14 +428,45 @@ export function resolveApplicationField(
     };
   }
 
+  const profileValue = profileFieldValue?.trim() || undefined;
+  if (profileValue) {
+    const explicitPermanent = isExplicitPermanentProfileKey(
+      mapping.canonicalKey
+    );
+    return {
+      descriptor,
+      mapping: {
+        ...mapping,
+        valueSource: "profile",
+        // A sensitive field may auto-fill only when its value came from a
+        // dedicated permanent key written from an explicit user statement.
+        requiresUser: mapping.requiresUser && !explicitPermanent
+      },
+      value: profileValue
+    };
+  }
+
+  const historical = historicalAnswer?.trim() || undefined;
+  if (historical) {
+    return {
+      descriptor,
+      mapping: {
+        ...mapping,
+        confidence: 1,
+        requiresUser: false,
+        valueSource: "saved_answer"
+      },
+      value: historical
+    };
+  }
+
   return {
     descriptor,
     mapping: {
       ...mapping,
-      valueSource: profileFieldValue ? "profile" : "missing",
-      requiresUser: mapping.requiresUser || !profileFieldValue
-    },
-    value: profileFieldValue
+      valueSource: "missing",
+      requiresUser: true
+    }
   };
 }
 
@@ -431,11 +484,7 @@ export function waitingFieldFor(
   field: ResolvedField,
   fillFailed = false
 ): ApplicationWaitingField | null {
-  if (
-    !fillFailed &&
-    field.mapping.valueSource === "saved_answer" &&
-    field.value?.trim()
-  ) {
+  if (!fillFailed && hasExplicitVerifiedValue(field)) {
     return null;
   }
   const uncertain =
@@ -444,7 +493,7 @@ export function waitingFieldFor(
     field.mapping.confidence < 0.7;
   const shouldPause =
     fillFailed ||
-    field.mapping.sensitive ||
+    (field.mapping.sensitive && !hasExplicitVerifiedValue(field)) ||
     isCustomScreeningField(field) ||
     (field.descriptor.required && uncertain);
   if (!shouldPause) return null;
@@ -462,6 +511,9 @@ export function waitingFieldFor(
     fieldId: field.descriptor.fieldId,
     label: fieldLabel(field.descriptor),
     reason,
+    canonicalKey: field.mapping.canonicalKey,
+    sensitive: field.mapping.sensitive,
+    question: applicationQuestionText(field.descriptor).slice(0, 1000),
     inputType: waitingInputType(field.descriptor),
     options: field.descriptor.options,
     required: field.descriptor.required
@@ -848,15 +900,76 @@ export async function processApplicationPage(
     const descriptors = await discoverFormFields(page);
     const mappings = await mapFormFields(env, descriptors);
     const answers = input.answers || {};
+    const candidatesById = new Map(
+      (input.savedAnswerCandidates || []).map((candidate) => [
+        candidate.answerId,
+        candidate
+      ])
+    );
+    if (input.ownerName) {
+      // Query only unresolved questions and cap the count. A large ATS page
+      // must not trigger unbounded embedding traffic; retrieval failure safely
+      // falls through to Human-in-the-Loop.
+      const retrievalMappings = mappings
+        .filter(
+          (mapping) =>
+            !answers[mapping.fieldId] &&
+            (mapping.requiresUser ||
+              !profileValue(input.profile, mapping.canonicalKey))
+        )
+        .slice(0, 10);
+      const retrievedGroups = await Promise.all(
+        retrievalMappings.map(async (mapping) => {
+          const descriptor = descriptors.find(
+            (field) => field.fieldId === mapping.fieldId
+          );
+          const question = descriptor
+            ? applicationQuestionText(descriptor)
+            : "";
+          if (!question) return [];
+          try {
+            return await retrieveRelevantMemories(
+              env,
+              input.ownerName!,
+              `Job application question: ${question}`,
+              5
+            );
+          } catch {
+            return [];
+          }
+        })
+      );
+      for (const memory of retrievedGroups.flat()) {
+        const candidate = parseSavedAnswerMemory(memory);
+        if (!candidate) continue;
+        const existing = candidatesById.get(candidate.answerId);
+        if (
+          !existing ||
+          (candidate.similarity || 0) > (existing.similarity || 0)
+        ) {
+          candidatesById.set(candidate.answerId, candidate);
+        }
+      }
+    }
+    const savedAnswerCandidates = [...candidatesById.values()];
     const fields: ResolvedField[] = mappings.map((mapping) => {
       const descriptor = descriptors.find(
         (field) => field.fieldId === mapping.fieldId
       )!;
+      const reusableAnswer = selectSavedAnswer(
+        descriptor,
+        mapping.canonicalKey,
+        savedAnswerCandidates,
+        0.84
+      );
       return resolveApplicationField(
         descriptor,
         mapping,
         answers[mapping.fieldId],
-        profileValue(input.profile, mapping.canonicalKey)
+        profileValue(input.profile, mapping.canonicalKey),
+        // Historical answers follow the structured/exact profile and only
+        // arrive after selectSavedAnswer's provenance/sensitivity checks.
+        reusableAnswer?.value
       );
     });
 

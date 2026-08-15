@@ -30,12 +30,22 @@ export async function searchJooble(
       response.status
     );
   const data = await response.json<JoobleResponse>();
-  return (data.jobs || []).slice(0, 20).map((job) => ({
-    title: job.title || "Untitled role",
-    company: job.company || "Unknown company",
-    location: job.location || "Unknown location",
-    link: job.link || "",
-    source: "jooble",
-    description: job.snippet || job.description || undefined
-  }));
+  return (data.jobs || []).slice(0, 20).map((job) => {
+    const description = job.description || job.snippet || undefined;
+    return {
+      title: job.title || "Untitled role",
+      company: job.company || "Unknown company",
+      location: job.location || "Unknown location",
+      link: job.link || "",
+      source: "jooble",
+      description,
+      // Jooble is a discovery provider. Its description fields are not a
+      // verifiable complete ATS posting, even when they are longer than the
+      // snippet field. The evaluator must resolve an official ATS URL or
+      // report insufficient content instead of manufacturing a score.
+      descriptionStatus: description
+        ? ("snippet" as const)
+        : ("missing" as const)
+    };
+  });
 }

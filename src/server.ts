@@ -7,6 +7,11 @@ import { AIChatAgent, type OnChatMessageOptions } from "@cloudflare/ai-chat";
 import { handleGoogleRoutes } from "./auth/googleRoutes";
 import { handleWeek3Routes } from "./routes/week3";
 import { handleApplicationRoutes } from "./routes/applications";
+import { ChatDirectory, handleAccountChatRoutes } from "./chat/accountChats";
+import {
+  isProtectedAccountChatName,
+  isProtectedDefaultAgentRoute
+} from "./chat/accountChatIdentity";
 import {
   getGoogleIdentity,
   getGoogleOAuthConfig,
@@ -54,6 +59,11 @@ import { indexResumeProfile } from "./resume/rag";
 import type { ResumeProfile } from "./resume/types";
 import { buildApplicantProfile } from "./applications/profile";
 import {
+  parseSavedAnswerMemory,
+  savedAnswerFromWaitingField,
+  serializeSavedAnswerMemory
+} from "./applications/savedAnswers";
+import {
   processApplicationPage,
   releaseApplicationBrowserSession
 } from "./applications/browser";
@@ -61,9 +71,30 @@ import type {
   ApplicationPageResult,
   ApplicationRun,
   ApplicationStatus,
+  ApplicationWaitingField,
+  CanonicalProfileKey,
   FormFillWorkflowParams
 } from "./applications/types";
-import { APPLY_SCORE_THRESHOLD } from "./jobs/evaluation";
+import {
+  APPLY_SCORE_THRESHOLD,
+  evaluateJobMatch,
+  type JobEvaluation,
+  type JobEvaluationStatus
+} from "./jobs/evaluation";
+import type { JobSummary } from "./jobs/types";
+import {
+  JOB_EVALUATION_TTL_MS,
+  recommendedEvaluationProblem,
+  resumeVersionHash,
+  sha256Hex,
+  type PersistedJobEvaluation
+} from "./jobs/evaluationRecords";
+import {
+  parseJobPostingUrl,
+  PostingResolutionError,
+  resolveJobPostingFromUrl,
+  type ResolvedJobPosting
+} from "./jobs/postingResolver";
 import { renderApplicationDemoPage } from "./applications/demoPage";
 import {
   normalizeFileData,
@@ -114,6 +145,98 @@ const profileMemoryExtractionSchema = z.object({
 });
 
 type ProfileMemoryExtraction = z.infer<typeof profileMemoryExtractionSchema>;
+
+const APPLICATION_PROFILE_MEMORY_KEYS: Partial<
+  Record<CanonicalProfileKey, string>
+> = {
+  "education.school": "profile:education:school",
+  "education.degree": "profile:education:degree",
+  "education.field": "profile:education:field",
+  "education.startDate": "profile:education:start_date",
+  "education.endDate": "profile:education:end_date",
+  "work.currentCompany": "profile:work:current_company",
+  "work.currentTitle": "profile:work:current_title",
+  "work.authorization": "profile:work:authorization",
+  "work.requiresSponsorship": "profile:work:requires_sponsorship",
+  "work.salary": "profile:work:salary",
+  "work.remotePreference": "profile:work:remote_preference",
+  "preferences.favoriteProgrammingLanguage":
+    "profile:preference:favorite_programming_language",
+  "preferences.favoriteProgrammingLanguageReason":
+    "profile:preference:favorite_programming_language_reason",
+  "demographics.gender": "profile:demographics:gender",
+  "demographics.raceEthnicity": "profile:demographics:race_ethnicity",
+  "demographics.disabilityStatus": "profile:demographics:disability_status",
+  "demographics.veteranStatus": "profile:demographics:veteran_status"
+};
+
+const APPLICANT_PROFILE_MEMORY_KEYS = [
+  "profile:name",
+  "profile:email",
+  "profile:phone",
+  "profile:telephone",
+  "profile:location",
+  "profile:address",
+  "profile:city",
+  "profile:region",
+  "profile:state",
+  "profile:postal",
+  "profile:postal_code",
+  "profile:zip",
+  "profile:zipcode",
+  "profile:linkedin",
+  "profile:github",
+  "profile:portfolio",
+  "profile:website",
+  "profile:work:salary_expectation",
+  "profile:favorite_programming_language",
+  "profile:favorite_programming_language_reason",
+  ...Object.values(APPLICATION_PROFILE_MEMORY_KEYS)
+].filter((key, index, values) => values.indexOf(key) === index);
+
+const SENSITIVE_EXACT_MEMORY_KEYS = new Set([
+  "profile:work:authorization",
+  "profile:work:requires_sponsorship",
+  "profile:work:salary",
+  "profile:work:salary_expectation",
+  "profile:demographics:gender",
+  "profile:demographics:race_ethnicity",
+  "profile:demographics:disability_status",
+  "profile:demographics:veteran_status"
+]);
+
+const AUTOMATIC_EXACT_PROFILE_KEYS = new Set([
+  "profile:education:school",
+  "profile:education:degree",
+  "profile:education:field",
+  "profile:education:start_date",
+  "profile:education:end_date",
+  "profile:work:authorization",
+  "profile:work:requires_sponsorship",
+  "profile:work:salary",
+  "profile:work:remote_preference",
+  "profile:work:current_company",
+  "profile:work:current_title",
+  "profile:demographics:gender",
+  "profile:demographics:race_ethnicity",
+  "profile:demographics:disability_status",
+  "profile:demographics:veteran_status"
+]);
+
+function isAllowedAutomaticProfileKey(key: string) {
+  const normalized = key.toLowerCase();
+  return (
+    /^(?:profile:(?:name|email|location|timezone)|profile:(?:preference|goal):[a-z0-9_-]{1,50})$/i.test(
+      normalized
+    ) || AUTOMATIC_EXACT_PROFILE_KEYS.has(normalized)
+  );
+}
+
+function shouldIndexMemory(memory: MemoryEntry) {
+  if (SENSITIVE_EXACT_MEMORY_KEYS.has(memory.key.toLowerCase())) return false;
+  const savedAnswer = parseSavedAnswerMemory(memory);
+  return !savedAnswer?.sensitive;
+}
 
 function encodeBase64(bytes: Uint8Array) {
   let binary = "";
@@ -267,6 +390,7 @@ export class ChatAgent extends AIChatAgent<Env> {
         object_key TEXT NOT NULL,
         file_name TEXT NOT NULL,
         media_type TEXT NOT NULL,
+        content_hash TEXT,
         updated_at INTEGER NOT NULL
       )
     `;
@@ -288,9 +412,53 @@ export class ChatAgent extends AIChatAgent<Env> {
         message TEXT,
         approval_token TEXT,
         approval_used INTEGER NOT NULL DEFAULT 0,
+        job_id TEXT,
+        evaluation_id TEXT,
+        evaluation_status TEXT NOT NULL DEFAULT 'not_evaluated',
+        initiation_type TEXT NOT NULL DEFAULT 'recommended',
+        canonical_apply_url TEXT,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       )
+    `;
+
+    this.sql`
+      CREATE TABLE IF NOT EXISTS job_postings (
+        job_id TEXT PRIMARY KEY,
+        ats TEXT,
+        posting_id TEXT,
+        hosted_url TEXT,
+        apply_url TEXT,
+        title TEXT NOT NULL,
+        company TEXT NOT NULL,
+        location TEXT NOT NULL,
+        description TEXT,
+        content_hash TEXT NOT NULL,
+        resolution_status TEXT NOT NULL,
+        fetched_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      )
+    `;
+
+    this.sql`
+      CREATE TABLE IF NOT EXISTS job_evaluations (
+        evaluation_id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        job_id TEXT NOT NULL,
+        resume_hash TEXT NOT NULL,
+        job_content_hash TEXT NOT NULL,
+        status TEXT NOT NULL,
+        score INTEGER,
+        decision TEXT NOT NULL,
+        result_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+      )
+    `;
+
+    this.sql`
+      CREATE INDEX IF NOT EXISTS job_evaluations_job_idx
+      ON job_evaluations (job_id, created_at DESC)
     `;
 
     this.sql`
@@ -316,6 +484,11 @@ export class ChatAgent extends AIChatAgent<Env> {
         PRIMARY KEY (run_id, field_id)
       )
     `;
+
+    // Older builds stored HITL answers as plaintext per application run.
+    // Current builds keep only account-scoped, user-confirmed memory records,
+    // so remove any legacy duplicates as soon as this object is opened.
+    this.sql`DELETE FROM application_answers`;
 
     this.sql`
       CREATE TABLE IF NOT EXISTS application_events (
@@ -357,6 +530,33 @@ export class ChatAgent extends AIChatAgent<Env> {
       this
         .sql`ALTER TABLE application_runs ADD COLUMN approval_used INTEGER NOT NULL DEFAULT 0`;
     }
+    if (!runColumns.has("job_id")) {
+      this.sql`ALTER TABLE application_runs ADD COLUMN job_id TEXT`;
+    }
+    if (!runColumns.has("evaluation_id")) {
+      this.sql`ALTER TABLE application_runs ADD COLUMN evaluation_id TEXT`;
+    }
+    if (!runColumns.has("evaluation_status")) {
+      this
+        .sql`ALTER TABLE application_runs ADD COLUMN evaluation_status TEXT NOT NULL DEFAULT 'not_evaluated'`;
+    }
+    if (!runColumns.has("initiation_type")) {
+      this
+        .sql`ALTER TABLE application_runs ADD COLUMN initiation_type TEXT NOT NULL DEFAULT 'recommended'`;
+    }
+    if (!runColumns.has("canonical_apply_url")) {
+      this
+        .sql`ALTER TABLE application_runs ADD COLUMN canonical_apply_url TEXT`;
+    }
+
+    const resumeFileColumns = new Set(
+      this.sql<{ name: string }>`PRAGMA table_info(resume_files)`.map(
+        (column) => column.name
+      )
+    );
+    if (!resumeFileColumns.has("content_hash")) {
+      this.sql`ALTER TABLE resume_files ADD COLUMN content_hash TEXT`;
+    }
 
     const pageColumns = new Set(
       this.sql<{ name: string }>`PRAGMA table_info(application_pages)`.map(
@@ -393,6 +593,16 @@ export class ChatAgent extends AIChatAgent<Env> {
       status: ApplicationStatus;
       current_page: number;
       browser_session_id: string | null;
+      job_id: string | null;
+      evaluation_id: string | null;
+      evaluation_status:
+        | "not_evaluated"
+        | "resolving"
+        | "evaluated"
+        | "insufficient_job_content"
+        | "failed";
+      initiation_type: "recommended" | "user_direct" | "demo";
+      canonical_apply_url: string | null;
       message: string | null;
       created_at: number;
       updated_at: number;
@@ -411,7 +621,25 @@ export class ChatAgent extends AIChatAgent<Env> {
       "cancelled"
     ]);
     const validAts = new Set(["greenhouse", "lever", "generic"]);
-    if (row && (!validStatuses.has(row.status) || !validAts.has(row.ats))) {
+    const validEvaluationStatuses = new Set([
+      "not_evaluated",
+      "resolving",
+      "evaluated",
+      "insufficient_job_content",
+      "failed"
+    ]);
+    const validInitiationTypes = new Set([
+      "recommended",
+      "user_direct",
+      "demo"
+    ]);
+    if (
+      row &&
+      (!validStatuses.has(row.status) ||
+        !validAts.has(row.ats) ||
+        !validEvaluationStatuses.has(row.evaluation_status) ||
+        !validInitiationTypes.has(row.initiation_type))
+    ) {
       return null;
     }
     return row
@@ -419,10 +647,15 @@ export class ChatAgent extends AIChatAgent<Env> {
           runId: row.run_id,
           workflowId: row.workflow_id || undefined,
           userId: row.user_id,
-          jobUrl: row.job_url,
+          jobUrl: row.canonical_apply_url || row.job_url,
           jobTitle: row.job_title,
           company: row.company,
-          matchScore: row.match_score,
+          matchScore:
+            row.evaluation_status === "evaluated" ? row.match_score : undefined,
+          evaluationId: row.evaluation_id || undefined,
+          evaluationStatus: row.evaluation_status,
+          initiationType: row.initiation_type,
+          jobId: row.job_id || undefined,
           ats: row.ats,
           status: row.status,
           currentPage: row.current_page,
@@ -722,99 +955,451 @@ export class ChatAgent extends AIChatAgent<Env> {
     return { run, workflowId: run.workflowId, current };
   }
 
-  private async createApplicationRun(request: Request) {
-    const input = (await request.json()) as {
-      jobUrl?: string;
-      jobTitle?: string;
-      company?: string;
-      matchScore?: number;
-      demo?: boolean;
-    };
-    let jobHost = "";
+  private evaluationRow(evaluationId: string): PersistedJobEvaluation | null {
+    this.ensureWeek3Tables();
+    const row = this.sql<{
+      evaluation_id: string;
+      user_id: string;
+      job_id: string;
+      resume_hash: string;
+      job_content_hash: string;
+      status: JobEvaluationStatus;
+      score: number | null;
+      decision: "apply" | "skip" | "unavailable";
+      result_json: string;
+      created_at: number;
+      expires_at: number;
+    }>`SELECT * FROM job_evaluations WHERE evaluation_id = ${evaluationId} LIMIT 1`[0];
+    if (!row) return null;
     try {
-      jobHost = input.jobUrl
-        ? new URL(input.jobUrl).hostname.toLowerCase()
-        : "";
+      const stored = JSON.parse(row.result_json) as JobEvaluation & {
+        hostedUrl?: string;
+        applyUrl?: string;
+      };
+      return {
+        ...stored,
+        evaluationId: row.evaluation_id,
+        userId: row.user_id,
+        jobId: row.job_id,
+        resumeHash: row.resume_hash,
+        jobContentHash: row.job_content_hash,
+        status: row.status,
+        score: row.score,
+        decision: row.decision,
+        createdAt: row.created_at,
+        expiresAt: row.expires_at
+      };
     } catch {
-      jobHost = "";
+      return null;
     }
-    const demoUrl = "https://workinghelper.com/demo/application-form";
-    const isDemo = input.demo === true && input.jobUrl === demoUrl;
-    if (
-      !input.jobUrl ||
-      !input.jobUrl.startsWith("https://") ||
-      (!isDemo &&
-        !(
-          jobHost === "greenhouse.io" ||
-          jobHost.endsWith(".greenhouse.io") ||
-          jobHost === "lever.co" ||
-          jobHost.endsWith(".lever.co")
-        ))
-    ) {
+  }
+
+  private async persistJobEvaluation(input: JobSummary) {
+    this.ensureWeek3Tables();
+    const profile = this.getResumeProfileLocal();
+    if (!profile) {
       throw new ApiError(
         "VALIDATION_ERROR",
-        "A Greenhouse or Lever HTTPS application URL is required.",
-        400
-      );
-    }
-    if (!input.jobTitle?.trim() || !input.company?.trim()) {
-      throw new ApiError(
-        "VALIDATION_ERROR",
-        "Job title and company are required.",
-        400
-      );
-    }
-    const matchScore = Number(input.matchScore);
-    if (
-      !Number.isInteger(matchScore) ||
-      matchScore < 0 ||
-      matchScore > 100 ||
-      matchScore <= APPLY_SCORE_THRESHOLD
-    ) {
-      throw new ApiError(
-        "VALIDATION_ERROR",
-        `The saved job evaluation must be strictly above ${APPLY_SCORE_THRESHOLD} before form filling starts.`,
+        "Upload and save a resume before evaluating jobs.",
         409
       );
     }
-    if (!isDemo && !this.getResumeProfileLocal()) {
+
+    const baseJob: JobSummary = {
+      title: input.title.trim().slice(0, 240),
+      company: input.company.trim().slice(0, 240),
+      location: input.location.trim().slice(0, 240),
+      description: input.description?.trim().slice(0, 40_000),
+      descriptionStatus: input.descriptionStatus,
+      link: input.link.trim().slice(0, 2_000),
+      source: input.source
+    };
+    if (!baseJob.title || !baseJob.link) {
+      throw new ApiError(
+        "VALIDATION_ERROR",
+        "A job title and URL are required for evaluation.",
+        400
+      );
+    }
+
+    let resolved: ResolvedJobPosting | undefined;
+    let resolutionError: PostingResolutionError | undefined;
+    let officialPosting = false;
+    try {
+      parseJobPostingUrl(baseJob.link);
+      officialPosting = true;
+      resolved = await resolveJobPostingFromUrl(this.env, baseJob.link);
+    } catch (error) {
+      if (error instanceof PostingResolutionError) {
+        if (officialPosting || error.code !== "unsupported_ats") {
+          resolutionError = error;
+        }
+      } else {
+        throw error;
+      }
+    }
+
+    const job: JobSummary = resolved
+      ? {
+          title: resolved.title || baseJob.title,
+          company:
+            resolved.company || baseJob.company || resolved.companySite || "",
+          location: resolved.location || baseJob.location,
+          description: resolved.description,
+          descriptionStatus: "full",
+          link: resolved.hostedUrl,
+          source: baseJob.source
+        }
+      : baseJob;
+    const jobContentHash =
+      resolved?.contentHash ||
+      (await sha256Hex({
+        title: job.title,
+        company: job.company,
+        location: job.location,
+        description: job.description || "",
+        link: job.link
+      }));
+    const jobId = resolved
+      ? `${resolved.ats}:${resolved.postingId}`
+      : `external:${(await sha256Hex(job.link)).slice(0, 40)}`;
+    const now = Date.now();
+    const ownerId = this.name.replace(/^resume:/, "");
+    const resumeHash = await resumeVersionHash(
+      profile,
+      this.getResumeFileLocal()?.contentHash
+    );
+    let evaluation: JobEvaluation;
+    if (resolutionError) {
+      evaluation = {
+        job,
+        status: "insufficient_job_content",
+        score: null,
+        decision: "unavailable",
+        matchedSkills: [],
+        missingSkills: [],
+        reason: `The official posting could not be resolved (${resolutionError.code}); a reliable score was not calculated.`,
+        evidence: []
+      };
+    } else if (!resolved && baseJob.descriptionStatus !== "full") {
+      evaluation = {
+        job,
+        status: "insufficient_job_content",
+        score: null,
+        decision: "unavailable",
+        matchedSkills: [],
+        missingSkills: [],
+        reason:
+          "The provider supplied only a search-result summary, not a verified complete job description.",
+        evidence: []
+      };
+    } else {
+      evaluation = await evaluateJobMatch(
+        this.env,
+        ownerId,
+        profile,
+        job
+      ).catch(() => ({
+        job,
+        status: "failed" as const,
+        score: null,
+        decision: "unavailable" as const,
+        matchedSkills: [],
+        missingSkills: [],
+        reason: "The job evaluation could not be completed.",
+        evidence: []
+      }));
+    }
+
+    this.sql`
+      INSERT OR REPLACE INTO job_postings (
+        job_id, ats, posting_id, hosted_url, apply_url, title, company,
+        location, description, content_hash, resolution_status, fetched_at,
+        updated_at
+      ) VALUES (
+        ${jobId}, ${resolved?.ats || null}, ${resolved?.postingId || null},
+        ${resolved?.hostedUrl || job.link}, ${resolved?.applyUrl || null},
+        ${job.title}, ${job.company}, ${job.location},
+        ${job.description || null}, ${jobContentHash},
+        ${resolved ? "resolved" : resolutionError ? "failed" : "provided"},
+        ${resolved ? Date.parse(resolved.fetchedAt) : now}, ${now}
+      )
+    `;
+    const evaluationId = crypto.randomUUID();
+    const expiresAt = now + JOB_EVALUATION_TTL_MS;
+    const stored = {
+      ...evaluation,
+      hostedUrl: resolved?.hostedUrl,
+      applyUrl: resolved?.applyUrl
+    };
+    this.sql`
+      INSERT INTO job_evaluations (
+        evaluation_id, user_id, job_id, resume_hash, job_content_hash,
+        status, score, decision, result_json, created_at, expires_at
+      ) VALUES (
+        ${evaluationId}, ${ownerId}, ${jobId}, ${resumeHash},
+        ${jobContentHash}, ${evaluation.status}, ${evaluation.score},
+        ${evaluation.decision}, ${JSON.stringify(stored)}, ${now}, ${expiresAt}
+      )
+    `;
+    return this.evaluationRow(evaluationId);
+  }
+
+  private async createJobEvaluation(request: Request) {
+    const input = (await request.json()) as Partial<JobSummary>;
+    if (
+      typeof input.title !== "string" ||
+      typeof input.link !== "string" ||
+      (input.source !== "jooble" && input.source !== "linkedin")
+    ) {
+      throw new ApiError(
+        "VALIDATION_ERROR",
+        "The job evaluation payload is invalid.",
+        400
+      );
+    }
+    return this.persistJobEvaluation({
+      title: input.title,
+      company: typeof input.company === "string" ? input.company : "",
+      location: typeof input.location === "string" ? input.location : "",
+      description:
+        typeof input.description === "string" ? input.description : undefined,
+      descriptionStatus:
+        input.descriptionStatus === "full" ||
+        input.descriptionStatus === "snippet" ||
+        input.descriptionStatus === "missing"
+          ? input.descriptionStatus
+          : undefined,
+      link: input.link,
+      source: input.source
+    });
+  }
+
+  private activeApplicationForUrl(canonicalApplyUrl: string) {
+    const terminalStatuses: ApplicationStatus[] = [
+      "ready_for_review",
+      "submitted",
+      "failed",
+      "blocked",
+      "cancelled"
+    ];
+    const row = this.sql<{ run_id: string }>`
+      SELECT run_id FROM application_runs
+      WHERE canonical_apply_url = ${canonicalApplyUrl}
+        AND status NOT IN (
+          ${terminalStatuses[0]}, ${terminalStatuses[1]},
+          ${terminalStatuses[2]}, ${terminalStatuses[3]},
+          ${terminalStatuses[4]}
+        )
+      ORDER BY created_at DESC LIMIT 1
+    `[0];
+    return row ? this.applicationDetail(row.run_id) : null;
+  }
+
+  private requireSavedResume() {
+    const profile = this.getResumeProfileLocal();
+    if (!profile) {
       throw new ApiError(
         "VALIDATION_ERROR",
         "Upload and save a resume before starting an application.",
         409
       );
     }
+    return profile;
+  }
+
+  private async createRecommendedApplicationRun(request: Request) {
+    const input = (await request.json()) as { evaluationId?: string };
+    if (
+      typeof input.evaluationId !== "string" ||
+      !/^[0-9a-f-]{36}$/i.test(input.evaluationId)
+    ) {
+      throw new ApiError(
+        "VALIDATION_ERROR",
+        "A valid server evaluation ID is required.",
+        400
+      );
+    }
+    const evaluation = this.evaluationRow(input.evaluationId);
+    const ownerId = this.name.replace(/^resume:/, "");
+    if (!evaluation) {
+      throw new ApiError(
+        "VALIDATION_ERROR",
+        "The saved job evaluation was not found for this account.",
+        404
+      );
+    }
+    const profile = this.requireSavedResume();
+    const currentResumeHash = await resumeVersionHash(
+      profile,
+      this.getResumeFileLocal()?.contentHash
+    );
+    const posting = this.sql<{
+      apply_url: string | null;
+      hosted_url: string | null;
+      content_hash: string;
+      title: string;
+      company: string;
+    }>`SELECT apply_url, hosted_url, content_hash, title, company FROM job_postings WHERE job_id = ${evaluation.jobId} LIMIT 1`[0];
+    if (!posting?.apply_url) {
+      throw new ApiError(
+        "VALIDATION_ERROR",
+        "The posting content or application URL no longer matches this evaluation.",
+        409
+      );
+    }
+    const canonical = parseJobPostingUrl(posting.apply_url);
+    const policyProblem = recommendedEvaluationProblem(evaluation, {
+      userId: ownerId,
+      resumeHash: currentResumeHash,
+      jobContentHash: posting.content_hash,
+      canonicalApplyUrl: canonical.applyUrl
+    });
+    const policyErrors = {
+      wrong_owner: {
+        message: "The saved job evaluation was not found for this account.",
+        status: 404
+      },
+      not_recommended: {
+        message: `Only a trusted evaluation strictly above ${APPLY_SCORE_THRESHOLD} can start a recommended application.`,
+        status: 409
+      },
+      expired: {
+        message:
+          "The saved job evaluation has expired. Evaluate the current posting again.",
+        status: 409
+      },
+      resume_changed: {
+        message:
+          "The resume changed after this evaluation. Evaluate the job again.",
+        status: 409
+      },
+      job_changed: {
+        message:
+          "The posting content no longer matches this evaluation. Evaluate it again.",
+        status: 409
+      },
+      url_changed: {
+        message: "The evaluation is not bound to the current application URL.",
+        status: 409
+      }
+    } as const;
+    if (policyProblem) {
+      const failure = policyErrors[policyProblem];
+      throw new ApiError("VALIDATION_ERROR", failure.message, failure.status);
+    }
+    // recommendedEvaluationProblem already enforces this invariant; retain an
+    // explicit narrowing guard before passing the value into workflow state.
+    if (evaluation.score === null) {
+      throw new ApiError(
+        "VALIDATION_ERROR",
+        "The saved recommendation has no trusted score.",
+        409
+      );
+    }
+    let currentPosting: ResolvedJobPosting;
+    try {
+      currentPosting = await resolveJobPostingFromUrl(
+        this.env,
+        posting.hosted_url || canonical.hostedUrl
+      );
+    } catch {
+      throw new ApiError(
+        "VALIDATION_ERROR",
+        "The current posting could not be revalidated. Evaluate it again before applying.",
+        409
+      );
+    }
+    if (
+      currentPosting.contentHash !== evaluation.jobContentHash ||
+      currentPosting.applyUrl !== canonical.applyUrl
+    ) {
+      throw new ApiError(
+        "VALIDATION_ERROR",
+        "The posting changed after this evaluation. Evaluate it again before applying.",
+        409
+      );
+    }
+    const existing = this.activeApplicationForUrl(canonical.applyUrl);
+    if (existing) return existing;
     const runId = crypto.randomUUID();
-    const now = Date.now();
-    const params: FormFillWorkflowParams = {
+    await this.startApplicationWorkflow({
       runId,
-      // The public route already selected the per-Google-subject Durable
-      // Object. Persist only that opaque owner key, never an email address.
-      userId: this.name.replace(/^resume:/, ""),
-      ownerName: this.name.replace(/^resume:/, ""),
-      jobUrl: input.jobUrl,
-      jobTitle: input.jobTitle.trim(),
-      company: input.company.trim(),
-      matchScore
-    };
-    await this.startApplicationWorkflow(params, now);
+      userId: ownerId,
+      ownerName: ownerId,
+      jobUrl: canonical.applyUrl,
+      jobTitle: posting.title,
+      company: posting.company,
+      matchScore: evaluation.score,
+      evaluationId: evaluation.evaluationId,
+      evaluationStatus: "evaluated",
+      initiationType: "recommended",
+      jobId: evaluation.jobId
+    });
     return this.applicationDetail(runId);
   }
 
-  private createDemoApplicationRun() {
-    return this.createApplicationRun(
-      new Request("https://workinghelper.com/internal/applications", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          demo: true,
-          jobUrl: "https://workinghelper.com/demo/application-form",
-          jobTitle: "Blocked-application takeover lab",
-          company: "AitherPath Demo",
-          matchScore: 100
-        })
-      })
+  private async createDirectApplicationRun(request: Request) {
+    const input = (await request.json()) as { jobUrl?: string };
+    if (typeof input.jobUrl !== "string") {
+      throw new ApiError(
+        "VALIDATION_ERROR",
+        "A supported Lever or Greenhouse application URL is required.",
+        400
+      );
+    }
+    this.requireSavedResume();
+    let canonical;
+    try {
+      canonical = parseJobPostingUrl(input.jobUrl);
+    } catch (error) {
+      if (error instanceof PostingResolutionError) {
+        throw new ApiError("VALIDATION_ERROR", error.message, 400);
+      }
+      throw error;
+    }
+    const existing = this.activeApplicationForUrl(canonical.applyUrl);
+    if (existing) return existing;
+    const resolved = await resolveJobPostingFromUrl(
+      this.env,
+      canonical.hostedUrl
+    ).catch(() => null);
+    const ownerId = this.name.replace(/^resume:/, "");
+    const runId = crypto.randomUUID();
+    await this.startApplicationWorkflow({
+      runId,
+      userId: ownerId,
+      ownerName: ownerId,
+      jobUrl: canonical.applyUrl,
+      jobTitle: resolved?.title || "Application draft",
+      company: resolved?.company || canonical.companySite,
+      evaluationStatus: "not_evaluated",
+      initiationType: "user_direct",
+      jobId: `${canonical.ats}:${canonical.postingId}`
+    });
+    return this.applicationDetail(runId);
+  }
+
+  private async createDemoApplicationRun() {
+    const existing = this.activeApplicationForUrl(
+      "https://workinghelper.com/demo/application-form"
     );
+    if (existing) return existing;
+    const ownerId = this.name.replace(/^resume:/, "");
+    const runId = crypto.randomUUID();
+    await this.startApplicationWorkflow({
+      runId,
+      userId: ownerId,
+      ownerName: ownerId,
+      jobUrl: "https://workinghelper.com/demo/application-form",
+      jobTitle: "Blocked-application takeover lab",
+      company: "AitherPath Demo",
+      matchScore: 100,
+      evaluationStatus: "evaluated",
+      initiationType: "demo",
+      jobId: "demo:blocked-application"
+    });
+    return this.applicationDetail(runId);
   }
 
   async startApplicationWorkflow(
@@ -822,19 +1407,55 @@ export class ChatAgent extends AIChatAgent<Env> {
     createdAt = Date.now()
   ) {
     this.ensureWeek3Tables();
-    if (
-      !Number.isInteger(params.matchScore) ||
-      params.matchScore < 0 ||
-      params.matchScore > 100 ||
-      params.matchScore <= APPLY_SCORE_THRESHOLD
-    ) {
-      throw new Error(
-        `Match score must be strictly above ${APPLY_SCORE_THRESHOLD}.`
-      );
-    }
     const isDemo =
+      params.initiationType === "demo" &&
       params.jobUrl === "https://workinghelper.com/demo/application-form" &&
       params.company === "AitherPath Demo";
+    const expectedOwner = this.name.replace(/^resume:/, "");
+    if (params.userId !== expectedOwner || params.ownerName !== expectedOwner) {
+      throw new Error("The application owner does not match this account.");
+    }
+
+    let canonicalApplyUrl = params.jobUrl;
+    let ats: "greenhouse" | "lever" | "generic" = "generic";
+    if (isDemo) {
+      if (
+        params.evaluationStatus !== "evaluated" ||
+        params.matchScore !== 100
+      ) {
+        throw new Error("The application demo parameters are invalid.");
+      }
+    } else {
+      const posting = parseJobPostingUrl(params.jobUrl);
+      canonicalApplyUrl = posting.applyUrl;
+      ats = posting.ats;
+      if (params.initiationType === "recommended") {
+        if (
+          params.evaluationStatus !== "evaluated" ||
+          !params.evaluationId ||
+          !Number.isInteger(params.matchScore) ||
+          (params.matchScore as number) < 0 ||
+          (params.matchScore as number) > 100 ||
+          (params.matchScore as number) <= APPLY_SCORE_THRESHOLD
+        ) {
+          throw new Error(
+            `A recommended application requires a trusted evaluation strictly above ${APPLY_SCORE_THRESHOLD}.`
+          );
+        }
+      } else if (params.initiationType === "user_direct") {
+        if (
+          params.evaluationStatus !== "not_evaluated" ||
+          params.evaluationId !== undefined ||
+          params.matchScore !== undefined
+        ) {
+          throw new Error(
+            "A direct application must not depend on an evaluation or match score."
+          );
+        }
+      } else {
+        throw new Error("The application initiation type is invalid.");
+      }
+    }
     if (!isDemo && !this.getResumeProfileLocal()) {
       throw new Error(
         "Upload and save a resume before starting an application."
@@ -852,11 +1473,16 @@ export class ChatAgent extends AIChatAgent<Env> {
     this.sql`
       INSERT INTO application_runs (
         run_id, user_id, job_url, job_title, company, match_score, ats,
-        status, current_page, shadow_mode, workflow_id, created_at, updated_at
+        status, current_page, shadow_mode, workflow_id, job_id,
+        evaluation_id, evaluation_status, initiation_type,
+        canonical_apply_url, created_at, updated_at
       ) VALUES (
-        ${params.runId}, ${params.userId}, ${params.jobUrl}, ${params.jobTitle},
-        ${params.company}, ${params.matchScore}, ${"generic"}, ${"created"},
-        ${0}, ${1}, ${params.runId}, ${createdAt}, ${createdAt}
+        ${params.runId}, ${params.userId}, ${canonicalApplyUrl},
+        ${params.jobTitle}, ${params.company}, ${params.matchScore ?? 0},
+        ${ats}, ${"created"}, ${0}, ${1}, ${params.runId},
+        ${params.jobId || null}, ${params.evaluationId || null},
+        ${params.evaluationStatus}, ${params.initiationType},
+        ${canonicalApplyUrl}, ${createdAt}, ${createdAt}
       )
     `;
     // Use the application run ID as the durable workflow instance ID and
@@ -898,24 +1524,47 @@ export class ChatAgent extends AIChatAgent<Env> {
     return { runId: params.runId, workflowId };
   }
 
-  private async startSharedApplicationWorkflow(params: FormFillWorkflowParams) {
-    const profile = await this.getSharedResumeProfile();
-    if (!profile) {
-      throw new Error(
-        "The saved resume profile could not be resolved for this account. Please refresh the account session and try again."
-      );
-    }
+  private async evaluateSharedJob(job: JobSummary) {
     const agent = this.env.ChatAgent.get(
       this.env.ChatAgent.idFromName(this.applicationStorageName())
     );
     const response = await agent.fetch(
-      new Request("https://workinghelper.com/internal/applications", {
+      new Request("https://workinghelper.com/internal/job-evaluations", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           "X-WorkingHelper-Internal": "applications"
         },
-        body: JSON.stringify(params)
+        body: JSON.stringify(job)
+      })
+    );
+    const payload = await response.json<{
+      data?: PersistedJobEvaluation;
+      error?: { message?: string };
+    }>();
+    if (!response.ok || !payload.data?.evaluationId) {
+      throw new Error(
+        payload.error?.message || "The job evaluation could not be persisted."
+      );
+    }
+    return payload.data;
+  }
+
+  private async startSharedApplicationWorkflow(
+    path: "recommended" | "direct",
+    body: { evaluationId: string } | { jobUrl: string }
+  ) {
+    const agent = this.env.ChatAgent.get(
+      this.env.ChatAgent.idFromName(this.applicationStorageName())
+    );
+    const response = await agent.fetch(
+      new Request(`https://workinghelper.com/internal/applications/${path}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-WorkingHelper-Internal": "applications"
+        },
+        body: JSON.stringify(body)
       })
     );
     const payload = await response.json<{
@@ -1276,12 +1925,14 @@ export class ChatAgent extends AIChatAgent<Env> {
       object_key: string;
       file_name: string;
       media_type: string;
-    }>`SELECT object_key, file_name, media_type FROM resume_files WHERE id = ${"default"} LIMIT 1`[0];
+      content_hash: string | null;
+    }>`SELECT object_key, file_name, media_type, content_hash FROM resume_files WHERE id = ${"default"} LIMIT 1`[0];
     return row && row.media_type === "application/pdf"
       ? {
           key: row.object_key,
           name: row.file_name,
-          mediaType: "application/pdf" as const
+          mediaType: "application/pdf" as const,
+          contentHash: row.content_hash || undefined
         }
       : undefined;
   }
@@ -1307,6 +1958,10 @@ export class ChatAgent extends AIChatAgent<Env> {
       .map((byte) => byte.toString(16).padStart(2, "0"))
       .join("");
     const objectKey = `${ownerHash}/resume.pdf`;
+    const fileDigest = await crypto.subtle.digest("SHA-256", bytes);
+    const contentHash = [...new Uint8Array(fileDigest)]
+      .map((byte) => byte.toString(16).padStart(2, "0"))
+      .join("");
     const fileName = (input.fileName || "resume.pdf").replace(
       /[^a-zA-Z0-9._ -]/g,
       "_"
@@ -1317,9 +1972,10 @@ export class ChatAgent extends AIChatAgent<Env> {
     });
     this.sql`
       INSERT OR REPLACE INTO resume_files (
-        id, object_key, file_name, media_type, updated_at
+        id, object_key, file_name, media_type, content_hash, updated_at
       ) VALUES (
-        ${"default"}, ${objectKey}, ${fileName}, ${"application/pdf"}, ${Date.now()}
+        ${"default"}, ${objectKey}, ${fileName}, ${"application/pdf"},
+        ${contentHash}, ${Date.now()}
       )
     `;
     return this.getResumeFileLocal();
@@ -1607,6 +2263,13 @@ export class ChatAgent extends AIChatAgent<Env> {
     );
   }
 
+  private listMemoryKeys(keys: string[]) {
+    const uniqueKeys = [
+      ...new Set(keys.map((key) => key.trim()).filter(Boolean))
+    ];
+    return uniqueKeys.flatMap((key) => this.listMemory(key));
+  }
+
   private async upsertMemory(request: Request) {
     this.ensureWeek3Tables();
     const input = memoryPostSchema.parse(await request.json());
@@ -1664,7 +2327,26 @@ export class ChatAgent extends AIChatAgent<Env> {
     const ownerName = this.currentMemoryOwnerName();
     if (!ownerName) {
       const memory = this.saveMemoryValue(key, value);
-      await indexMemory(this.env, "anonymous", memory).catch(() => false);
+      if (shouldIndexMemory(memory)) {
+        await indexMemory(this.env, "anonymous", memory).catch(() => false);
+      }
+      return memory;
+    }
+
+    return this.saveMemoryForOwner(ownerName, key, value);
+  }
+
+  /** Save directly into an authenticated account's shared memory partition. */
+  private async saveMemoryForOwner(
+    ownerName: string,
+    key: string,
+    value: string
+  ) {
+    if (!ownerName.trim() || ownerName === "anonymous") {
+      const memory = this.saveMemoryValue(key, value);
+      if (shouldIndexMemory(memory)) {
+        await indexMemory(this.env, "anonymous", memory).catch(() => false);
+      }
       return memory;
     }
 
@@ -1684,8 +2366,13 @@ export class ChatAgent extends AIChatAgent<Env> {
       data?: MemoryEntry;
     }>();
 
-    const memory = payload.data || this.saveMemoryValue(key, value);
-    await indexMemory(this.env, ownerName, memory).catch(() => false);
+    if (!response.ok || !payload.data) {
+      throw new Error("The account memory could not be updated.");
+    }
+    const memory = payload.data;
+    if (shouldIndexMemory(memory)) {
+      await indexMemory(this.env, ownerName, memory).catch(() => false);
+    }
     return memory;
   }
 
@@ -1704,9 +2391,11 @@ export class ChatAgent extends AIChatAgent<Env> {
       // seed the vector index when a user has no indexed matches yet.
       const legacyMemories = await this.listSharedMemory();
       await Promise.all(
-        legacyMemories.map((memory) =>
-          indexMemory(this.env, ownerName, memory).catch(() => false)
-        )
+        legacyMemories
+          .filter(shouldIndexMemory)
+          .map((memory) =>
+            indexMemory(this.env, ownerName, memory).catch(() => false)
+          )
       );
       return this.memoryContext(legacyMemories.slice(0, 5));
     } catch {
@@ -1877,9 +2566,15 @@ export class ChatAgent extends AIChatAgent<Env> {
           "Explicit, durable user profile facts extracted from the latest message.",
         system: `You extract durable personal profile facts from a user's latest message.
 Return only facts the user explicitly stated, not guesses or temporary task details.
-Save useful facts such as name, email, location, IANA time zone, job-role preferences, work preferences, and recurring goals.
-Use these key formats: profile:name, profile:email, profile:location, profile:timezone, profile:preference:<short_name>, profile:goal:<short_name>.
-Normalize an explicitly stated time zone to an IANA identifier when possible. Do not save passwords, API keys, tokens, financial data, government IDs, health data, or other secrets.
+Save useful facts such as name, email, location, IANA time zone, education, job-role preferences, work preferences, work authorization, sponsorship needs, recurring goals, and answers the user clearly gives for future job applications.
+Use only these key formats:
+- profile:name, profile:email, profile:location, profile:timezone
+- profile:preference:<short_name>, profile:goal:<short_name>
+- profile:education:school|degree|field|start_date|end_date
+- profile:work:authorization|requires_sponsorship|salary|remote_preference|current_company|current_title
+- profile:demographics:gender|race_ethnicity|disability_status|veteran_status
+Demographic and disability values may be saved only when the user clearly and directly states their own answer. Never infer them from a name, resume, location, writing, or another fact. Do not create a diagnosis or broaden the user's wording.
+Normalize an explicitly stated time zone to an IANA identifier when possible. Do not save passwords, API keys, tokens, financial-account data, government IDs, medical records, or other secrets.
 If there is no durable profile fact, return an empty memories array.`,
         prompt: cleanText,
         abortSignal: undefined
@@ -1888,6 +2583,7 @@ If there is no durable profile fact, return an empty memories array.`,
       const extracted = result.object as ProfileMemoryExtraction;
       const saved: MemoryEntry[] = [];
       for (const candidate of extracted.memories) {
+        if (!isAllowedAutomaticProfileKey(candidate.key)) continue;
         if (
           /password|secret|token|api.?key|access.?token|refresh.?token|oauth|social.?security|passport|credit.?card/i.test(
             `${candidate.key} ${candidate.value}`
@@ -1949,8 +2645,15 @@ If there is no durable profile fact, return an empty memories array.`,
         ? await getGoogleIdentity(accessToken).catch(() => null)
         : null;
       const agentOwner = this.name.split(":")[0] || "anonymous";
+      const verifiedOwner = request.headers.get(
+        "X-WorkingHelper-Verified-Owner"
+      );
       this.saveMemoryOwnerName(
-        identity?.sub ? `google:${identity.sub}` : `anonymous:${agentOwner}`
+        verifiedOwner && /^google:[A-Za-z0-9_-]+$/.test(verifiedOwner)
+          ? verifiedOwner
+          : identity?.sub
+            ? `google:${identity.sub}`
+            : `anonymous:${agentOwner}`
       );
       return successJson({ synced: Boolean(this.gmailCookieHeader) });
     }
@@ -2009,8 +2712,12 @@ If there is no durable profile fact, return an empty memories array.`,
           url.pathname === "/internal/week3/memory" &&
           request.method === "GET"
         ) {
+          const requestedKeys = url.searchParams.getAll("key");
           return successJson({
-            memories: this.listMemory(url.searchParams.get("key") || undefined)
+            memories:
+              requestedKeys.length > 0
+                ? this.listMemoryKeys(requestedKeys)
+                : this.listMemory()
           });
         }
 
@@ -2120,6 +2827,60 @@ If there is no durable profile fact, return an empty memories array.`,
       }
     }
 
+    if (url.pathname.startsWith("/internal/job-evaluations")) {
+      if (request.headers.get("X-WorkingHelper-Internal") !== "applications") {
+        return errorJson(
+          new ApiError("AUTHENTICATION_REQUIRED", "Internal route only.", 401),
+          requestId
+        );
+      }
+      try {
+        if (
+          url.pathname === "/internal/job-evaluations" &&
+          request.method === "POST"
+        ) {
+          return successJson(await this.createJobEvaluation(request), {
+            status: 201
+          });
+        }
+        const match = url.pathname.match(
+          /^\/internal\/job-evaluations\/([0-9a-f-]{36})$/i
+        );
+        if (match && request.method === "GET") {
+          const evaluation = this.evaluationRow(match[1]);
+          return evaluation
+            ? successJson(evaluation)
+            : errorJson(
+                new ApiError(
+                  "VALIDATION_ERROR",
+                  "The saved job evaluation was not found.",
+                  404
+                ),
+                requestId
+              );
+        }
+        return errorJson(
+          new ApiError(
+            "VALIDATION_ERROR",
+            "Unsupported job evaluation route.",
+            404
+          ),
+          requestId
+        );
+      } catch (error) {
+        return errorJson(
+          error instanceof ApiError
+            ? error
+            : new ApiError(
+                "APPLICATION_ERROR",
+                "The job evaluation could not be completed.",
+                500
+              ),
+          requestId
+        );
+      }
+    }
+
     if (url.pathname.startsWith("/internal/applications")) {
       if (request.headers.get("X-WorkingHelper-Internal") !== "applications") {
         return errorJson(
@@ -2128,9 +2889,33 @@ If there is no durable profile fact, return an empty memories array.`,
         );
       }
       try {
+        if (
+          url.pathname === "/internal/applications/recommended" &&
+          request.method === "POST"
+        ) {
+          return successJson(
+            await this.createRecommendedApplicationRun(request),
+            { status: 201 }
+          );
+        }
+        if (
+          url.pathname === "/internal/applications/direct" &&
+          request.method === "POST"
+        ) {
+          return successJson(await this.createDirectApplicationRun(request), {
+            status: 201
+          });
+        }
         const match = url.pathname.match(
           /^\/internal\/applications(?:\/([^/]+))?(?:\/(answers|approve|cancel|takeover|takeover-complete|retry))?$/
         );
+        if (!match) {
+          throw new ApiError(
+            "VALIDATION_ERROR",
+            "Unsupported application route.",
+            404
+          );
+        }
         const runId = match?.[1] ? decodeURIComponent(match[1]) : null;
         const action = match?.[2] || null;
         if (runId === "demo" && !action && request.method === "POST") {
@@ -2139,9 +2924,11 @@ If there is no durable profile fact, return an empty memories array.`,
           });
         }
         if (!runId && request.method === "POST") {
-          return successJson(await this.createApplicationRun(request), {
-            status: 201
-          });
+          throw new ApiError(
+            "VALIDATION_ERROR",
+            "Choose the direct or recommended application endpoint. Client-provided match scores are not accepted.",
+            400
+          );
         }
         if (!runId && request.method === "GET") {
           return successJson({ applications: this.applicationList() });
@@ -2316,10 +3103,13 @@ If there is no durable profile fact, return an empty memories array.`,
       getResumeProfile: () => this.getSharedResumeProfile(),
       saveResumeProfile: (profile, sourceName) =>
         this.saveSharedResumeProfile(profile, sourceName),
+      evaluateJob: (job) => this.evaluateSharedJob(job),
       getResumeOwnerName: () => this.resumeOwnerName(),
       startMeetingWorkflow: (params) => this.startMeetingWorkflow(params),
-      startApplicationWorkflow: (params) =>
-        this.startSharedApplicationWorkflow(params),
+      startRecommendedApplicationWorkflow: (evaluationId) =>
+        this.startSharedApplicationWorkflow("recommended", { evaluationId }),
+      startDirectApplicationWorkflow: (jobUrl) =>
+        this.startSharedApplicationWorkflow("direct", { jobUrl }),
       getApplicationStatus: (runId) =>
         this.sharedApplicationRequest<{
           run: ApplicationRun;
@@ -2503,8 +3293,14 @@ If there is no durable profile fact, return an empty memories array.`,
     const memoryAgent = this.env.ChatAgent.get(
       this.env.ChatAgent.idFromName(`memory:${input.ownerName}`)
     );
+    const memoryUrl = new URL(
+      "https://workinghelper.com/internal/week3/memory"
+    );
+    for (const key of APPLICANT_PROFILE_MEMORY_KEYS) {
+      memoryUrl.searchParams.append("key", key);
+    }
     const memoryResponse = await memoryAgent.fetch(
-      new Request("https://workinghelper.com/internal/week3/memory", {
+      new Request(memoryUrl, {
         headers: { "X-WorkingHelper-Internal": "week3" }
       })
     );
@@ -2646,15 +3442,60 @@ If there is no durable profile fact, return an empty memories array.`,
 
   async workflowSaveApplicationAnswers(
     runId: string,
-    answers: Record<string, string>
+    answers: Record<string, string>,
+    waitingFields: ApplicationWaitingField[],
+    ownerName: string,
+    sourceUrl: string
   ) {
     this.ensureWeek3Tables();
-    // The Workflow already durably carries these answers for the current run.
-    // Do not duplicate user-authored screening, legal, or demographic answers
-    // as plaintext application records. Clear values written by older builds.
+    // The Workflow durably carries field-id answers for this run. Cross-run
+    // reuse is stored in the authenticated memory partition by semantic
+    // question/canonical key, never in the application event log.
     this.sql`DELETE FROM application_answers WHERE run_id = ${runId}`;
-    this.recordApplicationEvent(runId, "answers:attached-to-workflow", {
-      fieldIds: Object.keys(answers)
+    const sourceOrigin = (() => {
+      try {
+        return new URL(sourceUrl).origin;
+      } catch {
+        return undefined;
+      }
+    })();
+    const fieldsById = new Map(
+      waitingFields.map((field) => [field.fieldId, field] as const)
+    );
+    const savedKeys: string[] = [];
+    for (const [fieldId, value] of Object.entries(answers)) {
+      const field = fieldsById.get(fieldId);
+      if (!field || !value.trim()) continue;
+      const canonicalKey = field.canonicalKey ?? null;
+      try {
+        const savedAnswer = savedAnswerFromWaitingField(field, value, {
+          sourceOrigin
+        });
+        const memory = await serializeSavedAnswerMemory(savedAnswer);
+        await this.saveMemoryForOwner(ownerName, memory.key, memory.value);
+        savedKeys.push(memory.key);
+      } catch {
+        // A persistence/embedding outage must not trap an already-confirmed
+        // answer inside the workflow. The current run still resumes safely.
+      }
+
+      // Standard facts receive an exact profile key as well, so a repeated
+      // ATS can fill them even when Vectorize retrieval is temporarily down.
+      const profileKey = canonicalKey
+        ? APPLICATION_PROFILE_MEMORY_KEYS[canonicalKey]
+        : undefined;
+      if (profileKey) {
+        try {
+          await this.saveMemoryForOwner(ownerName, profileKey, value.trim());
+          savedKeys.push(profileKey);
+        } catch {
+          // See the best-effort persistence note above.
+        }
+      }
+    }
+    this.recordApplicationEvent(runId, "answers:saved-to-account-memory", {
+      fieldIds: Object.keys(answers),
+      memoryCount: savedKeys.length
     });
   }
 
@@ -2760,6 +3601,7 @@ If there is no durable profile fact, return an empty memories array.`,
 
 export { ScheduleMeetingWorkflow } from "./workflows/scheduleMeeting";
 export { FormFillWorkflow } from "./workflows/formFill";
+export { ChatDirectory };
 
 export default {
   async fetch(request: Request, env: Env) {
@@ -2805,6 +3647,19 @@ export default {
         getRequestId(request)
       );
     }
+
+    // Account-owned chat instances are selected only after verifying the
+    // Google OAuth cookies in the custom route. Never allow a caller to skip
+    // that check by addressing a Durable Object through /agents/... directly.
+    if (isProtectedDefaultAgentRoute(url.pathname)) {
+      return errorJson(
+        new ApiError("AUTHENTICATION_REQUIRED", "Chat not found.", 404),
+        getRequestId(request)
+      );
+    }
+
+    const accountChatResponse = await handleAccountChatRoutes(request, env);
+    if (accountChatResponse) return accountChatResponse;
 
     // User-facing LinkedIn connection flow. The browser session is keyed by
     // the signed-in/anonymous app user, so users never need to copy a session
@@ -2998,6 +3853,12 @@ export default {
       if (!agentName) {
         return errorJson(
           new ApiError("VALIDATION_ERROR", "Agent name is required.", 400),
+          getRequestId(request)
+        );
+      }
+      if (isProtectedAccountChatName(agentName)) {
+        return errorJson(
+          new ApiError("AUTHENTICATION_REQUIRED", "Chat not found.", 404),
           getRequestId(request)
         );
       }

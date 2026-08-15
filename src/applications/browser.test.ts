@@ -33,6 +33,16 @@ describe("application browser safety", () => {
       true
     );
     expect(isAllowedApplicationUrl("https://jobs.lever.co/acme/1")).toBe(true);
+    expect(isAllowedApplicationUrl("https://jobs.eu.lever.co/acme/1")).toBe(
+      true
+    );
+    expect(
+      isAllowedApplicationUrl("https://job-boards.greenhouse.io/acme/jobs/1")
+    ).toBe(true);
+    expect(isAllowedApplicationUrl("https://evil.lever.co/acme/1")).toBe(false);
+    expect(
+      isAllowedApplicationUrl("https://attacker.greenhouse.io/acme/1")
+    ).toBe(false);
     expect(isAllowedApplicationUrl("https://evil.example/form")).toBe(false);
     expect(
       isAllowedApplicationUrl(
@@ -207,6 +217,9 @@ describe("application browser safety", () => {
     expect(isCustomScreeningField(field)).toBe(true);
     expect(waitingFieldFor(field)).toMatchObject({
       fieldId: "field-motivation",
+      canonicalKey: null,
+      sensitive: false,
+      question: "Why do you love Java?",
       inputType: "textarea",
       required: false
     });
@@ -285,6 +298,124 @@ describe("application browser safety", () => {
     expect(shouldFillResolvedField(resolved)).toBe(true);
     expect(isCustomScreeningField(resolved)).toBe(false);
     expect(waitingFieldFor(resolved)).toBeNull();
+  });
+
+  it("applies current answer then profile then historical-answer priority", () => {
+    const descriptor = {
+      fieldId: "field-school",
+      tag: "input" as const,
+      label: "School",
+      required: true,
+      locatorHint: "#school"
+    };
+    const mapping = {
+      fieldId: descriptor.fieldId,
+      canonicalKey: "education.school" as const,
+      confidence: 0.94,
+      requiresUser: false,
+      sensitive: false,
+      valueSource: "profile" as const,
+      evidence: []
+    };
+
+    expect(
+      resolveApplicationField(
+        descriptor,
+        mapping,
+        "Current answer university",
+        "Resume university",
+        "Historical university"
+      ).value
+    ).toBe("Current answer university");
+    expect(
+      resolveApplicationField(
+        descriptor,
+        mapping,
+        undefined,
+        "Resume university",
+        "Historical university"
+      )
+    ).toMatchObject({
+      value: "Resume university",
+      mapping: { valueSource: "profile" }
+    });
+    expect(
+      resolveApplicationField(
+        descriptor,
+        mapping,
+        undefined,
+        undefined,
+        "Historical university"
+      )
+    ).toMatchObject({
+      value: "Historical university",
+      mapping: { valueSource: "saved_answer" }
+    });
+  });
+
+  it("auto-fills an explicitly stored sensitive profile value", () => {
+    const descriptor = {
+      fieldId: "field-gender",
+      tag: "select" as const,
+      label: "Gender identity",
+      required: true,
+      options: ["Woman", "Man", "Non-binary", "Prefer not to say"],
+      locatorHint: "#gender"
+    };
+    const mapping = {
+      fieldId: descriptor.fieldId,
+      canonicalKey: "demographics.gender" as const,
+      confidence: 0.94,
+      requiresUser: true,
+      sensitive: true,
+      valueSource: "profile" as const,
+      evidence: []
+    };
+    const resolved = resolveApplicationField(
+      descriptor,
+      mapping,
+      undefined,
+      "Non-binary",
+      "Prefer not to say"
+    );
+
+    expect(resolved).toMatchObject({
+      value: "Non-binary",
+      mapping: { requiresUser: false, valueSource: "profile" }
+    });
+    expect(shouldFillResolvedField(resolved)).toBe(true);
+    expect(waitingFieldFor(resolved)).toBeNull();
+  });
+
+  it("never auto-fills an unverified sensitive field", () => {
+    const descriptor = {
+      fieldId: "field-gender",
+      tag: "select" as const,
+      label: "Gender identity",
+      required: true,
+      locatorHint: "#gender"
+    };
+    const mapping = {
+      fieldId: descriptor.fieldId,
+      canonicalKey: "demographics.gender" as const,
+      confidence: 0.94,
+      requiresUser: true,
+      sensitive: true,
+      valueSource: "missing" as const,
+      evidence: []
+    };
+    const resolved = resolveApplicationField(
+      descriptor,
+      mapping,
+      undefined,
+      undefined
+    );
+
+    expect(shouldFillResolvedField(resolved)).toBe(false);
+    expect(waitingFieldFor(resolved)).toMatchObject({
+      canonicalKey: "demographics.gender",
+      sensitive: true
+    });
   });
 
   it("does not accept a blank answer and still interrupts", () => {

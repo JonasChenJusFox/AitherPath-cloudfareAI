@@ -2,10 +2,32 @@ import type { MemoryEntry } from "../agent/types";
 import type { ApplicantProfile, CanonicalProfileKey } from "./types";
 import type { ResumeProfile } from "../resume/types";
 
-function memoryValue(memories: MemoryEntry[], patterns: RegExp[]) {
-  return memories.find((memory) =>
-    patterns.some((pattern) => pattern.test(memory.key))
-  )?.value;
+const EXPLICIT_PERMANENT_PROFILE_KEYS = new Set<CanonicalProfileKey>([
+  "work.authorization",
+  "work.requiresSponsorship",
+  "work.salary",
+  "work.remotePreference",
+  "preferences.favoriteProgrammingLanguage",
+  "preferences.favoriteProgrammingLanguageReason",
+  "demographics.gender",
+  "demographics.raceEthnicity",
+  "demographics.disabilityStatus",
+  "demographics.veteranStatus"
+]);
+
+/**
+ * These fields are populated only from dedicated permanent-memory keys. They
+ * are never inferred from a resume, summary, name, or fuzzy memory match.
+ */
+export function isExplicitPermanentProfileKey(key: CanonicalProfileKey | null) {
+  return Boolean(key && EXPLICIT_PERMANENT_PROFILE_KEYS.has(key));
+}
+
+function exactMemoryValue(memories: MemoryEntry[], keys: string[]) {
+  const expected = new Set(keys.map((key) => key.toLowerCase()));
+  return memories
+    .filter((memory) => expected.has(memory.key.toLowerCase()))
+    .sort((left, right) => right.updatedAt - left.updatedAt)[0]?.value;
 }
 
 function splitName(fullName?: string) {
@@ -21,36 +43,106 @@ export function buildApplicantProfile(
   memories: MemoryEntry[],
   resumeFile?: ApplicantProfile["resumeFile"]
 ): ApplicantProfile {
-  const fullName = resume.name || memoryValue(memories, [/^profile:name$/i]);
+  // Dedicated profile keys are explicit, user-verified account facts. They
+  // intentionally override resume facts, which may be older. Broad profile
+  // summaries and fuzzy memory matches never participate in factual filling.
+  const fullName = exactMemoryValue(memories, ["profile:name"]) || resume.name;
   const names = splitName(fullName);
+  // Resume parsing preserves document order. The first education and
+  // experience records are therefore the safest non-inferred primary values.
+  const primaryEducation = resume.education[0];
+  const primaryExperience = resume.experience[0];
   return {
     identity: { fullName, ...names },
     contact: {
-      email: resume.email || memoryValue(memories, [/^profile:email$/i]),
+      email: exactMemoryValue(memories, ["profile:email"]) || resume.email,
       phone:
-        resume.phone || memoryValue(memories, [/^profile:(phone|telephone)$/i]),
+        exactMemoryValue(memories, ["profile:phone", "profile:telephone"]) ||
+        resume.phone,
       location:
-        resume.location || memoryValue(memories, [/^profile:location$/i]),
-      address: memoryValue(memories, [/^profile:address$/i]),
-      city: memoryValue(memories, [/^profile:city$/i]),
-      region: memoryValue(memories, [/^profile:(region|state)$/i]),
-      postalCode: memoryValue(memories, [/^profile:(postal|zip)/i])
+        exactMemoryValue(memories, ["profile:location"]) || resume.location,
+      address: exactMemoryValue(memories, ["profile:address"]),
+      city: exactMemoryValue(memories, ["profile:city"]),
+      region: exactMemoryValue(memories, ["profile:region", "profile:state"]),
+      postalCode: exactMemoryValue(memories, [
+        "profile:postal_code",
+        "profile:postal",
+        "profile:zip_code",
+        "profile:zip"
+      ])
     },
     links: {
       linkedin:
-        resume.links?.linkedin ||
-        memoryValue(memories, [/^profile:linkedin$/i]),
+        exactMemoryValue(memories, ["profile:linkedin"]) ||
+        resume.links?.linkedin,
       github:
-        resume.links?.github || memoryValue(memories, [/^profile:github$/i]),
+        exactMemoryValue(memories, ["profile:github"]) || resume.links?.github,
       portfolio:
-        resume.links?.portfolio ||
-        memoryValue(memories, [/^profile:(portfolio|website)$/i])
+        exactMemoryValue(memories, ["profile:portfolio", "profile:website"]) ||
+        resume.links?.portfolio
+    },
+    education: {
+      school:
+        exactMemoryValue(memories, ["profile:education:school"]) ||
+        primaryEducation?.school,
+      degree:
+        exactMemoryValue(memories, ["profile:education:degree"]) ||
+        primaryEducation?.degree,
+      field:
+        exactMemoryValue(memories, ["profile:education:field"]) ||
+        primaryEducation?.field,
+      startDate:
+        exactMemoryValue(memories, ["profile:education:start_date"]) ||
+        primaryEducation?.startDate,
+      endDate:
+        exactMemoryValue(memories, ["profile:education:end_date"]) ||
+        primaryEducation?.endDate
     },
     work: {
-      authorization: memoryValue(memories, [/work.?authorization/i]),
-      requiresSponsorship: memoryValue(memories, [/sponsorship/i]),
-      salary: memoryValue(memories, [/salary/i]),
-      remotePreference: memoryValue(memories, [/remote/i])
+      currentCompany:
+        exactMemoryValue(memories, ["profile:work:current_company"]) ||
+        primaryExperience?.company,
+      currentTitle:
+        exactMemoryValue(memories, ["profile:work:current_title"]) ||
+        primaryExperience?.title,
+      // Legal and compensation answers must use dedicated keys written from
+      // an explicit user answer; broad preference/summary matching is unsafe.
+      authorization: exactMemoryValue(memories, ["profile:work:authorization"]),
+      requiresSponsorship: exactMemoryValue(memories, [
+        "profile:work:requires_sponsorship"
+      ]),
+      salary: exactMemoryValue(memories, [
+        "profile:work:salary",
+        // Retain compatibility with memories written by earlier deployments.
+        "profile:work:salary_expectation"
+      ]),
+      remotePreference: exactMemoryValue(memories, [
+        "profile:work:remote_preference"
+      ])
+    },
+    preferences: {
+      favoriteProgrammingLanguage: exactMemoryValue(memories, [
+        "profile:preference:favorite_programming_language",
+        "profile:favorite_programming_language"
+      ]),
+      favoriteProgrammingLanguageReason: exactMemoryValue(memories, [
+        "profile:preference:favorite_programming_language_reason",
+        "profile:favorite_programming_language_reason"
+      ])
+    },
+    // These are deliberately exact-key only. Never derive sensitive identity
+    // values from a profile summary, resume wording, name, or another answer.
+    demographics: {
+      gender: exactMemoryValue(memories, ["profile:demographics:gender"]),
+      raceEthnicity: exactMemoryValue(memories, [
+        "profile:demographics:race_ethnicity"
+      ]),
+      disabilityStatus: exactMemoryValue(memories, [
+        "profile:demographics:disability_status"
+      ]),
+      veteranStatus: exactMemoryValue(memories, [
+        "profile:demographics:veteran_status"
+      ])
     },
     resumeFile,
     resume

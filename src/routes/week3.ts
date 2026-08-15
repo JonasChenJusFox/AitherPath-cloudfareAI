@@ -1,4 +1,8 @@
-import { getGoogleSession, appendCookies } from "../auth/googleSession";
+import {
+  getGoogleSession,
+  appendCookies,
+  type GoogleSession
+} from "../auth/googleSession";
 import { getGoogleIdentity } from "../auth/googleOAuth";
 import {
   createCalendarEvent,
@@ -23,31 +27,6 @@ import {
 } from "../utils/api";
 import { z } from "zod";
 
-function getUserAgentStub(env: Env, email: string) {
-  const id = env.ChatAgent.idFromName(`google:${email.toLowerCase()}`);
-  return env.ChatAgent.get(id);
-}
-
-async function forwardToUserStorage(
-  env: Env,
-  email: string,
-  request: Request,
-  path: string
-) {
-  const url = new URL(request.url);
-  url.pathname = path;
-  const headers = new Headers(request.headers);
-  headers.set("X-WorkingHelper-Internal", "week3");
-
-  return getUserAgentStub(env, email).fetch(
-    new Request(url.toString(), {
-      method: request.method,
-      headers,
-      body: request.method === "GET" ? null : request.body
-    })
-  );
-}
-
 async function forwardToStableOwnerStorage(
   env: Env,
   owner: string,
@@ -66,6 +45,20 @@ async function forwardToStableOwnerStorage(
       body: request.method === "GET" ? null : request.body
     })
   );
+}
+
+async function stableGoogleOwnerName(session: GoogleSession) {
+  const identity = await getGoogleIdentity(session.accessToken).catch(
+    () => null
+  );
+  if (!identity?.sub) {
+    throw new ApiError(
+      "REAUTHORIZATION_REQUIRED",
+      "Google identity could not be verified. Please log in again.",
+      401
+    );
+  }
+  return `google:${identity.sub}`;
 }
 
 async function withGoogleAuth(
@@ -160,35 +153,32 @@ export async function handleWeek3Routes(request: Request, env: Env) {
     }
 
     if (url.pathname === "/api/preferences") {
-      return await withGoogleAuth(request, env, async (session) =>
-        forwardToUserStorage(
+      return await withGoogleAuth(request, env, async (session) => {
+        const ownerName = await stableGoogleOwnerName(session);
+        return forwardToStableOwnerStorage(
           env,
-          session.email,
+          `preferences:${ownerName}`,
           request,
           "/internal/week3/preferences"
-        )
-      );
+        );
+      });
     }
 
     if (url.pathname === "/api/memory") {
-      return await withGoogleAuth(request, env, async (session) =>
-        forwardToUserStorage(
+      return await withGoogleAuth(request, env, async (session) => {
+        const ownerName = await stableGoogleOwnerName(session);
+        return forwardToStableOwnerStorage(
           env,
-          session.email,
+          `memory:${ownerName}`,
           request,
           "/internal/week3/memory"
-        )
-      );
+        );
+      });
     }
 
     if (url.pathname === "/api/resume/profile") {
       return await withGoogleAuth(request, env, async (session) => {
-        const identity = await getGoogleIdentity(session.accessToken).catch(
-          () => null
-        );
-        const owner = identity?.sub
-          ? `resume:google:${identity.sub}`
-          : `google:${session.email.toLowerCase()}`;
+        const owner = `resume:${await stableGoogleOwnerName(session)}`;
         return forwardToStableOwnerStorage(
           env,
           owner,
@@ -200,12 +190,7 @@ export async function handleWeek3Routes(request: Request, env: Env) {
 
     if (url.pathname === "/api/resume/parse" && request.method === "POST") {
       return await withGoogleAuth(request, env, async (session) => {
-        const identity = await getGoogleIdentity(session.accessToken).catch(
-          () => null
-        );
-        const owner = identity?.sub
-          ? `resume:google:${identity.sub}`
-          : `google:${session.email.toLowerCase()}`;
+        const owner = `resume:${await stableGoogleOwnerName(session)}`;
         return forwardToStableOwnerStorage(
           env,
           owner,

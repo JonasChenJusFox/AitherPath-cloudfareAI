@@ -3,7 +3,6 @@ import { z } from "zod";
 import { searchAcrossProviders } from "../../jobSearch";
 import { safeToolExecution } from "../toolErrors";
 import type { AgentToolContext } from "../types";
-import { evaluateJobMatch } from "../../jobs/evaluation";
 
 export const jobSearchToolSchema = z
   .object({
@@ -70,22 +69,32 @@ export function createJobsTools(context: AgentToolContext) {
               sources: effectiveSources,
               linkedinSessionId: activeLinkedInSessionId || undefined
             }).then(async (result) => {
-              const profile =
-                evaluateMatches === false
-                  ? null
-                  : await context.getResumeProfile?.();
-              if (!profile) return result;
+              if (evaluateMatches === false) return result;
+              const profile = await context.getResumeProfile?.();
+              if (!profile) {
+                return {
+                  ...result,
+                  evaluations: [],
+                  evaluationStatus: {
+                    status: "unavailable" as const,
+                    reason:
+                      "No resume profile is saved yet. Upload or save a resume to evaluate job matches."
+                  }
+                };
+              }
+              if (!context.evaluateJob) {
+                return {
+                  ...result,
+                  evaluations: [],
+                  evaluationStatus: {
+                    status: "unavailable" as const,
+                    reason:
+                      "The server-side job evaluation service is not configured."
+                  }
+                };
+              }
               const evaluations = await Promise.all(
-                result.jobs
-                  .slice(0, 10)
-                  .map((job) =>
-                    evaluateJobMatch(
-                      context.env,
-                      context.getResumeOwnerName?.() || "anonymous",
-                      profile,
-                      job
-                    )
-                  )
+                result.jobs.slice(0, 10).map((job) => context.evaluateJob!(job))
               );
               return { ...result, evaluations };
             }),
