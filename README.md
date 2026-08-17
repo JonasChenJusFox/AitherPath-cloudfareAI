@@ -114,10 +114,12 @@ Both paths create the same approval-gated shadow draft:
 
 ```text
 saved resume profile + original PDF in private R2
-→ inspect compact form descriptors in Browser Rendering
+→ inspect compact, value-free control descriptors in Browser Rendering
 → deterministic field mapping
 → strict-schema OpenAI mapping for ambiguous fields
-→ fill known fields and upload the saved PDF
+→ execute control-specific adapters for text, native/ARIA selects, multi-selects, dates, radio/checkbox controls, and files
+→ add repeatable education or experience rows one at a time, verify the row-count postcondition, then re-observe the page
+→ verify each resulting control state and record value-free operation telemetry
 → durably pause for missing, legal, salary, sponsorship, or demographic answers
 → continue through non-final Next/Continue actions
 → pause for manual CAPTCHA takeover when required
@@ -131,7 +133,7 @@ CAPTCHA is never solved or bypassed by the agent. The workflow exposes Live View
 
 Observe-and-fill work has bounded automatic retries: at most three retries with a two-second exponential backoff, followed by a durable retry checkpoint requiring user consent. State-changing Next and Submit steps use zero automatic retries. If a Next result is uncertain, the workflow pauses and re-observes before another click; if a Submit result is uncertain, it stops at review rather than risking a duplicate application. Submit is unavailable until the final action is visible and the user provides the matching one-time approval token. A run is reported as submitted only when the destination supplies explicit receipt evidence or a verified post-submit page transition. A match score is only an eligibility gate and never authorizes submission by itself.
 
-For a deterministic blocked-application demonstration, log in with Google and choose **Run blocked-application demo** in the application panel. No resume upload is required: the lab uses a synthetic local-only applicant profile. The self-contained `/demo/application-form` route pauses for a custom screening answer, requires a simulated manual security check in the same Live View session, reaches the explicit final-approval checkpoint, and returns the fixed receipt `AITHERPATH-DEMO-0001` only after approval. The demo has no external form action, does not read the user's saved resume, and never sends information to an employer.
+For a deterministic blocked-application demonstration, log in with Google and choose **Run blocked-application demo** in the application panel. No resume upload is required: the lab uses a synthetic local-only applicant profile. The self-contained `/demo/application-form` route exercises an ARIA combobox/listbox, a skills multi-select, radio/checkbox and date controls, and dynamically added experience and education rows. It then pauses for a custom screening answer, requires a simulated manual security check in the same Live View session, reaches the explicit final-approval checkpoint, and returns the fixed receipt `AITHERPATH-DEMO-0001` only after approval. The demo has no external form action, does not read the user's saved resume, and never sends information to an employer.
 
 ## Project Structure
 

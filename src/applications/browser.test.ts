@@ -3,19 +3,69 @@ import {
   assertExpectedBrowserAction,
   canShadowClick,
   classifyAction,
+  controlledListboxSelector,
+  countRepeatableItems,
   detectAts,
   detectSubmissionOutcome,
+  descriptorControlKind,
+  expectedCheckStateForField,
   isAllowedApplicationUrl,
   isCustomScreeningField,
+  nativeSelectOptionArgument,
+  nextRepeatableAction,
+  planCustomOptionInteraction,
+  profileValueForDescriptor,
+  repeatIndexesInDomOrder,
+  repeatableSectionsFromFields,
   resolveApplicationField,
   sameApplicationAction,
+  scopeRepeatableAction,
   selectApplicationPageUrl,
   shouldFillResolvedField,
   stableFieldId,
+  structuralFingerprintFields,
   waitingFieldFor
 } from "./browser";
 import { detectHumanChallenge } from "./challenge";
-import type { ResolvedField } from "./types";
+import type {
+  ApplicantProfile,
+  FormFieldDescriptor,
+  ResolvedField
+} from "./types";
+
+const repeatableProfile = {
+  identity: {},
+  contact: {},
+  links: {},
+  education: {},
+  work: {},
+  preferences: {},
+  demographics: {},
+  resume: {
+    skills: [{ name: "TypeScript" }, { name: "Cloudflare Workers" }],
+    projects: [],
+    education: [
+      { school: "First University", degree: "BS" },
+      { school: "Second University", degree: "MS" }
+    ],
+    experience: [
+      {
+        company: "First Company",
+        title: "Engineer I",
+        description: "First role",
+        technologies: []
+      },
+      {
+        company: "Second Company",
+        title: "Engineer II",
+        description: "Second role",
+        technologies: [],
+        startDate: "2024-01",
+        endDate: "2025-06"
+      }
+    ]
+  }
+} satisfies ApplicantProfile;
 
 describe("application browser safety", () => {
   it("detects supported ATS hosts", () => {
@@ -119,8 +169,267 @@ describe("application browser safety", () => {
   it("allows shadow navigation but never final submission", () => {
     expect(canShadowClick({ kind: "next", label: "Continue" })).toBe(true);
     expect(
+      canShadowClick({
+        kind: "add_repeat",
+        label: "Add another experience",
+        repeatKind: "experience",
+        expectedCountBefore: 1,
+        expectedCount: 2,
+        operationKey: "repeat-experience:add:1:2"
+      })
+    ).toBe(true);
+    expect(
       canShadowClick({ kind: "submit", label: "Submit application" })
     ).toBe(false);
+  });
+
+  it("preserves ARIA widget semantics when the host element is a button", () => {
+    expect(
+      descriptorControlKind({
+        tag: "button",
+        role: "combobox",
+        ariaHasPopup: "listbox",
+        multiple: true
+      })
+    ).toBe("multiselect");
+    expect(descriptorControlKind({ tag: "other", role: "button" })).toBe(
+      "button"
+    );
+    expect(controlledListboxSelector("skills-listbox")).toBe(
+      '[id="skills-listbox"]'
+    );
+    expect(controlledListboxSelector()).toBe('[role="listbox"]');
+  });
+
+  it("keeps custom option selection idempotent when an option is already selected", () => {
+    expect(
+      planCustomOptionInteraction("TypeScript", [
+        { label: "Java", selected: false },
+        { label: "TypeScript", selected: true }
+      ])
+    ).toEqual({ index: 1, label: "TypeScript", shouldClick: false });
+    expect(
+      planCustomOptionInteraction("Java", [
+        { label: "Java", selected: false },
+        { label: "TypeScript", selected: true }
+      ])
+    ).toEqual({ index: 0, label: "Java", shouldClick: true });
+  });
+
+  it("passes one native option for single select and an array for multiselect", () => {
+    const options = [{ value: "remote" }, { value: "hybrid" }];
+    expect(nativeSelectOptionArgument(options, false)).toEqual({
+      value: "remote"
+    });
+    expect(nativeSelectOptionArgument(options, true)).toEqual(options);
+  });
+
+  it("normalizes one-based repeat suffixes to zero-based DOM item order", () => {
+    expect(
+      repeatIndexesInDomOrder([
+        {
+          repeatKind: "experience",
+          repeatItemRef: "experience-item-1",
+          controlKind: "text"
+        },
+        {
+          repeatKind: "experience",
+          repeatItemRef: "experience-item-1",
+          controlKind: "date"
+        },
+        {
+          repeatKind: "experience",
+          repeatItemRef: "experience-item-2",
+          controlKind: "text"
+        },
+        {
+          repeatKind: "education",
+          repeatItemRef: "education-item-1",
+          controlKind: "text"
+        }
+      ])
+    ).toEqual([0, 0, 1, 0]);
+  });
+
+  it("excludes runtime answer sentinels from identity and fingerprint material", () => {
+    const sentinel = "SECRET_APPLICANT_ANSWER_9417";
+    const base = {
+      fieldId: "work-mode",
+      tag: "button" as const,
+      role: "combobox",
+      controlKind: "combobox" as const,
+      type: "button",
+      name: "work-mode",
+      id: "work-mode",
+      label: "Preferred work arrangement",
+      ariaLabel: "Preferred work arrangement",
+      placeholder: "Select an arrangement",
+      sectionHeading: "Preferences",
+      required: true,
+      locatorHint: "#work-mode"
+    };
+    const withRuntimeState: FormFieldDescriptor = {
+      ...base,
+      currentValue: sentinel,
+      selectedValues: [sentinel],
+      nearbyText: sentinel,
+      checked: true,
+      optionDetails: [{ label: "Remote", selected: true }]
+    };
+
+    expect(stableFieldId(base)).toBe(stableFieldId(withRuntimeState));
+    expect(
+      JSON.stringify(structuralFingerprintFields([withRuntimeState]))
+    ).not.toContain(sentinel);
+  });
+
+  it("checks only the radio option that matches a boolean-like answer", () => {
+    const yes = {
+      label: "Yes",
+      currentValue: "yes"
+    };
+    const no = {
+      label: "No",
+      currentValue: "no"
+    };
+
+    expect(expectedCheckStateForField("radio", yes, "Yes")).toMatchObject({
+      checked: true,
+      reason: "option-match"
+    });
+    expect(expectedCheckStateForField("radio", no, "Yes")).toMatchObject({
+      checked: false,
+      reason: "option-mismatch"
+    });
+    expect(
+      expectedCheckStateForField("checkbox", { label: "I agree" }, "Yes")
+    ).toMatchObject({ checked: true, reason: "boolean-value" });
+  });
+
+  it("plans exactly one verified Add action for a repeatable resume section", () => {
+    const fields = [
+      {
+        fieldId: "experience-0-company",
+        tag: "input",
+        controlKind: "text",
+        label: "Company",
+        required: true,
+        locatorHint: '[name="experience[0][company]"]',
+        repeatKind: "experience",
+        repeatIndex: 0,
+        repeatItemRef: "experience-item-0",
+        repeatSectionId: "repeat-experience"
+      },
+      {
+        fieldId: "add-experience",
+        tag: "button",
+        controlKind: "button",
+        label: "Add another experience",
+        required: false,
+        locatorHint: '[data-repeatable-add="experience"]',
+        repeatKind: "experience",
+        repeatSectionId: "repeat-experience"
+      }
+    ] satisfies FormFieldDescriptor[];
+
+    expect(countRepeatableItems(fields, "experience")).toBe(1);
+    expect(repeatableSectionsFromFields(fields)).toEqual([
+      {
+        sectionId: "repeat-experience",
+        kind: "experience",
+        itemRefs: ["experience-item-0"],
+        addControl: {
+          locatorHint: '[data-repeatable-add="experience"]'
+        }
+      }
+    ]);
+
+    const add = nextRepeatableAction(fields, repeatableProfile);
+    expect(add).toMatchObject({
+      kind: "add_repeat",
+      sectionKind: "experience",
+      expectedCountBefore: 1,
+      postcondition: { expectedCount: 2 }
+    });
+    const classified = classifyAction(fields, add);
+    expect(classified).toMatchObject({
+      kind: "add_repeat",
+      locatorHint: '[data-repeatable-add="experience"]',
+      expectedCountBefore: 1,
+      expectedCount: 2,
+      operationKey: "repeat-experience:add:1:2"
+    });
+    expect(sameApplicationAction(classified, { ...classified })).toBe(true);
+    expect(
+      sameApplicationAction(classified, {
+        ...classified,
+        expectedCountBefore: 2
+      })
+    ).toBe(false);
+
+    const scoped = scopeRepeatableAction(classified, 0, "page-structure-a");
+    expect(scoped.operationKey).toMatch(/^repeat-/);
+    expect(scopeRepeatableAction(classified, 0, "page-structure-a")).toEqual(
+      scoped
+    );
+    expect(
+      scopeRepeatableAction(classified, 1, "page-structure-a").operationKey
+    ).not.toBe(scoped.operationKey);
+    expect(
+      scopeRepeatableAction(classified, 0, "page-structure-b").operationKey
+    ).not.toBe(scoped.operationKey);
+  });
+
+  it("resolves repeat fields from the matching structured resume row", () => {
+    expect(
+      profileValueForDescriptor(repeatableProfile, "work.currentCompany", {
+        repeatKind: "experience",
+        repeatIndex: 1
+      })
+    ).toBe("Second Company");
+    expect(
+      profileValueForDescriptor(repeatableProfile, "education.school", {
+        repeatKind: "education",
+        repeatIndex: 1
+      })
+    ).toBe("Second University");
+    expect(
+      profileValueForDescriptor(repeatableProfile, "work.startDate", {
+        repeatKind: "experience",
+        repeatIndex: 1
+      })
+    ).toBe("2024-01");
+    expect(
+      profileValueForDescriptor(repeatableProfile, "resume.skills", {})
+    ).toBe("TypeScript, Cloudflare Workers");
+  });
+
+  it("fingerprints control and repeat structure without applicant values", () => {
+    const payload = JSON.stringify(
+      structuralFingerprintFields([
+        {
+          fieldId: "skills",
+          tag: "other",
+          role: "combobox",
+          controlKind: "multiselect",
+          label: "Skills",
+          required: false,
+          currentValue: "private-value",
+          selectedValues: ["private-skill"],
+          checked: true,
+          locatorHint: "#skills",
+          repeatKind: "experience",
+          repeatIndex: 1,
+          repeatItemRef: "experience-item-1",
+          repeatSectionId: "repeat-experience"
+        }
+      ])
+    );
+
+    expect(payload).toContain("multiselect");
+    expect(payload).toContain("experience-item-1");
+    expect(payload).not.toContain("private-value");
+    expect(payload).not.toContain("private-skill");
   });
 
   it("classifies visible action labels without confusing them with form labels", () => {

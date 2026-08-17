@@ -23,6 +23,9 @@ export type ResumeExperience = {
   title: string;
   description: string;
   technologies: string[];
+  /** Factual dates copied from the resume; no date is inferred. */
+  startDate?: string;
+  endDate?: string;
 };
 
 export type ResumeProfile = {

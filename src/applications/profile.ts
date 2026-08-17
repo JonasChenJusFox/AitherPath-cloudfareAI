@@ -7,6 +7,7 @@ const EXPLICIT_PERMANENT_PROFILE_KEYS = new Set<CanonicalProfileKey>([
   "work.requiresSponsorship",
   "work.salary",
   "work.remotePreference",
+  "work.availableDate",
   "preferences.favoriteProgrammingLanguage",
   "preferences.favoriteProgrammingLanguageReason",
   "demographics.gender",
@@ -105,6 +106,16 @@ export function buildApplicantProfile(
       currentTitle:
         exactMemoryValue(memories, ["profile:work:current_title"]) ||
         primaryExperience?.title,
+      description: primaryExperience?.description,
+      startDate:
+        exactMemoryValue(memories, ["profile:work:start_date"]) ||
+        primaryExperience?.startDate,
+      endDate:
+        exactMemoryValue(memories, ["profile:work:end_date"]) ||
+        primaryExperience?.endDate,
+      availableDate: exactMemoryValue(memories, [
+        "profile:work:available_date"
+      ]),
       // Legal and compensation answers must use dedicated keys written from
       // an explicit user answer; broad preference/summary matching is unsafe.
       authorization: exactMemoryValue(memories, ["profile:work:authorization"]),
@@ -154,6 +165,12 @@ export function profileValue(
   key: CanonicalProfileKey | null
 ) {
   if (!key) return undefined;
+  if (key === "resume.skills") {
+    const skills = profile.resume.skills
+      .map((skill) => skill.name.trim())
+      .filter(Boolean);
+    return skills.length > 0 ? skills.join(", ") : undefined;
+  }
   if (key === "resume.file") {
     return profile.resumeFile ? "__aitherpath_resume_file__" : undefined;
   }

@@ -45,6 +45,10 @@ export type CanonicalProfileKey =
   | "education.endDate"
   | "work.currentCompany"
   | "work.currentTitle"
+  | "work.description"
+  | "work.startDate"
+  | "work.endDate"
+  | "work.availableDate"
   | "work.authorization"
   | "work.requiresSponsorship"
   | "work.salary"
@@ -55,6 +59,7 @@ export type CanonicalProfileKey =
   | "demographics.raceEthnicity"
   | "demographics.disabilityStatus"
   | "demographics.veteranStatus"
+  | "resume.skills"
   | "resume.file";
 
 export type ApplicantProfile = {
@@ -87,6 +92,10 @@ export type ApplicantProfile = {
   work: {
     currentCompany?: string;
     currentTitle?: string;
+    description?: string;
+    startDate?: string;
+    endDate?: string;
+    availableDate?: string;
     authorization?: string;
     requiresSponsorship?: string;
     salary?: string;
@@ -111,9 +120,35 @@ export type ApplicantProfile = {
   resume: ResumeProfile;
 };
 
+export type FormControlKind =
+  | "text"
+  | "textarea"
+  | "native_select"
+  | "native_multiselect"
+  | "checkbox"
+  | "radio"
+  | "combobox"
+  | "multiselect"
+  | "date"
+  | "file"
+  | "contenteditable"
+  | "button"
+  | "unknown";
+
+export type RepeatSectionKind = "education" | "experience";
+
+export type FormOptionDescriptor = {
+  label: string;
+  value?: string;
+  selected?: boolean;
+  disabled?: boolean;
+};
+
 export type FormFieldDescriptor = {
   fieldId: string;
   tag: "input" | "textarea" | "select" | "button" | "other";
+  controlKind?: FormControlKind;
+  role?: string;
   type?: string;
   name?: string;
   id?: string;
@@ -123,10 +158,52 @@ export type FormFieldDescriptor = {
   autocomplete?: string;
   required: boolean;
   options?: string[];
+  optionDetails?: FormOptionDescriptor[];
+  multiple?: boolean;
+  checked?: boolean;
+  disabled?: boolean;
+  readOnly?: boolean;
+  ariaExpanded?: boolean;
+  ariaControls?: string;
+  ariaHasPopup?: string;
+  ariaInvalid?: boolean;
+  contentEditable?: boolean;
+  selectedValues?: string[];
   sectionHeading?: string;
   nearbyText?: string;
   currentValue?: string;
   locatorHint: string;
+  /** Zero-based locator match used when an ATS repeats the same name/id. */
+  locatorIndex?: number;
+  /** Value-free repeatable-section metadata discovered from the DOM. */
+  repeatKind?: RepeatSectionKind;
+  repeatIndex?: number;
+  repeatItemRef?: string;
+  repeatSectionId?: string;
+};
+
+export type ApplicationOperationKind =
+  | "fill"
+  | "select_one"
+  | "select_many"
+  | "check"
+  | "upload"
+  | "add_repeat"
+  | "next"
+  | "submit";
+
+/**
+ * Value-free operation telemetry. Applicant answers and DOM text are never
+ * stored here; the record exists to measure verified browser behavior.
+ */
+export type ApplicationOperation = {
+  operationId: string;
+  kind: ApplicationOperationKind;
+  controlKind?: FormControlKind;
+  fieldId?: string;
+  verified: boolean;
+  durationMs: number;
+  failureCode?: string;
 };
 
 export type FieldMapping = {
@@ -183,6 +260,8 @@ export type ApplicationWaitingField = {
     | "text"
     | "textarea"
     | "select"
+    | "multiselect"
+    | "date"
     | "checkbox"
     | "radio"
     | "verification";
@@ -215,10 +294,15 @@ export type ApplicationPageResult = {
   fields: ResolvedField[];
   filled: number;
   errors: string[];
+  operations?: ApplicationOperation[];
   nextAction: {
-    kind: "next" | "review" | "submit" | "none";
+    kind: "next" | "review" | "submit" | "add_repeat" | "none";
     label?: string;
     locatorHint?: string;
+    repeatKind?: RepeatSectionKind;
+    expectedCountBefore?: number;
+    expectedCount?: number;
+    operationKey?: string;
   };
   waitingFields: ApplicationWaitingField[];
   interruption?: ApplicationPageInterruption;

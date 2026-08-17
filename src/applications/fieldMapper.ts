@@ -49,12 +49,34 @@ const RULES: Rule[] = [
     pattern: /field\s+of\s+study|major|discipline/i
   },
   {
+    key: "work.availableDate",
+    pattern:
+      /(?:earliest|first|preferred)?\s*(?:available|availability)\s*(?:start\s*)?date|date\s+(?:you\s+)?(?:can|could|are)\s+(?:start|available)/i
+  },
+  {
+    key: "work.startDate",
+    pattern:
+      /(?:experience|employment|employer|company|job|role|work)[^a-z]{0,20}(?:start|from)(?:[-_ ]?date)?\b|\b(?:start|from)(?:[-_ ]?date)?[^a-z]{0,20}(?:experience|employment|employer|company|job|role|work)/i
+  },
+  {
+    key: "work.endDate",
+    pattern:
+      /(?:experience|employment|employer|company|job|role|work)[^a-z]{0,20}(?:end|to)(?:[-_ ]?date)?\b|\b(?:end|to)(?:[-_ ]?date)?[^a-z]{0,20}(?:experience|employment|employer|company|job|role|work)/i
+  },
+  {
     key: "work.currentCompany",
-    pattern: /current\s+(company|employer)|company\s+name/i
+    pattern:
+      /current\s+(company|employer)|company\s+name|employer\s+name|(?:^|\b)employer(?:\b|$)/i
   },
   {
     key: "work.currentTitle",
-    pattern: /current\s+(job\s+)?title|current\s+position/i
+    pattern:
+      /current\s+(job\s+)?title|current\s+position|job\s+title|position\s+title|role\s+title/i
+  },
+  {
+    key: "work.description",
+    pattern:
+      /(?:role|job|work|employment|experience)\s+(?:description|summary)|responsibilit(?:y|ies)|describe\s+(?:this|your)\s+(?:role|work|experience)/i
   },
   {
     key: "work.requiresSponsorship",
@@ -123,7 +145,7 @@ export function deterministicFieldMapping(
   field: FormFieldDescriptor
 ): FieldMapping | null {
   const text = fieldText(field);
-  if (field.tag === "button") return null;
+  if (field.tag === "button" || field.controlKind === "button") return null;
 
   const exactAutocomplete: Partial<Record<string, CanonicalProfileKey>> = {
     email: "contact.email",
@@ -155,6 +177,83 @@ export function deterministicFieldMapping(
   }
   if (field.type === "tel") {
     return mapping(field, "contact.phone", 0.99, false, "type=tel");
+  }
+
+  // Repeat metadata disambiguates otherwise generic labels such as "Start
+  // date". It is structural evidence from the current ATS section, not a
+  // guess based on an applicant value.
+  if (field.repeatKind === "experience") {
+    if (/\b(?:start|from)(?:[-_ ]?date)?\b/i.test(text)) {
+      return mapping(
+        field,
+        "work.startDate",
+        0.99,
+        false,
+        "repeatKind=experience; date=start"
+      );
+    }
+    if (/\b(?:end|to)(?:[-_ ]?date)?\b/i.test(text)) {
+      return mapping(
+        field,
+        "work.endDate",
+        0.99,
+        false,
+        "repeatKind=experience; date=end"
+      );
+    }
+  }
+
+  if (field.repeatKind === "education") {
+    if (/\b(?:start|from)(?:[-_ ]?date)?\b/i.test(text)) {
+      return mapping(
+        field,
+        "education.startDate",
+        0.99,
+        false,
+        "repeatKind=education; date=start"
+      );
+    }
+    if (/\b(?:end|to|graduation)(?:[-_ ]?date)?\b/i.test(text)) {
+      return mapping(
+        field,
+        "education.endDate",
+        0.99,
+        false,
+        "repeatKind=education; date=end"
+      );
+    }
+  }
+
+  const compactIdentities = [
+    field.label,
+    field.ariaLabel,
+    field.placeholder,
+    field.name,
+    field.id
+  ]
+    .filter((value): value is string => Boolean(value))
+    .map((value) =>
+      value
+        .replaceAll("[", " ")
+        .replaceAll("]", " ")
+        .replace(/[_-]+/g, " ")
+        .trim()
+    );
+  if (
+    compactIdentities.some(
+      (identity) =>
+        /^(?:technical\s+|programming\s+)?skills?(?:\s+(?:list|set))?$/i.test(
+          identity
+        ) || /^(?:technologies|tech(?:nology)?\s+stack)$/i.test(identity)
+    )
+  ) {
+    return mapping(
+      field,
+      "resume.skills",
+      0.97,
+      false,
+      "Exact skills-list field"
+    );
   }
 
   const match = RULES.find((rule) => rule.pattern.test(text));
@@ -208,6 +307,10 @@ export const ALLOWED_PROFILE_KEYS: CanonicalProfileKey[] = [
   "education.endDate",
   "work.currentCompany",
   "work.currentTitle",
+  "work.description",
+  "work.startDate",
+  "work.endDate",
+  "work.availableDate",
   "work.authorization",
   "work.requiresSponsorship",
   "work.salary",
@@ -218,6 +321,7 @@ export const ALLOWED_PROFILE_KEYS: CanonicalProfileKey[] = [
   "demographics.raceEthnicity",
   "demographics.disabilityStatus",
   "demographics.veteranStatus",
+  "resume.skills",
   "resume.file"
 ];
 
@@ -264,6 +368,92 @@ type ResponsesBody = {
   error?: { message?: string } | string;
 };
 
+/**
+ * Deliberately value-free field metadata that may be sent to the mapping LLM.
+ *
+ * FormFieldDescriptor also contains live browser state (the applicant's
+ * current answer, selected options, checked state and locator details). None
+ * of that state is necessary to decide which canonical profile key describes
+ * a control, so keep this as an explicit allowlist instead of serializing the
+ * browser descriptor directly.
+ */
+type LlmFieldDescriptor = Pick<
+  FormFieldDescriptor,
+  | "fieldId"
+  | "tag"
+  | "controlKind"
+  | "role"
+  | "type"
+  | "name"
+  | "id"
+  | "ariaLabel"
+  | "placeholder"
+  | "autocomplete"
+  | "required"
+  | "options"
+  | "multiple"
+  | "disabled"
+  | "repeatKind"
+  | "repeatIndex"
+  | "repeatItemRef"
+  | "repeatSectionId"
+  | "sectionHeading"
+> & {
+  label?: string;
+  optionDetails?: Array<{
+    label: string;
+    value?: string;
+    disabled?: boolean;
+  }>;
+};
+
+function isPotentiallyDynamicControlLabel(field: FormFieldDescriptor) {
+  // Browser-backed custom comboboxes/multiselects are commonly buttons whose
+  // visible text changes to the selected answer. A contenteditable element's
+  // text can itself be the answer. Their stable aria label, placeholder,
+  // name/id and section heading remain available to the mapper.
+  return (
+    field.controlKind === "contenteditable" ||
+    field.contentEditable === true ||
+    ((field.controlKind === "combobox" ||
+      field.controlKind === "multiselect" ||
+      field.role === "combobox" ||
+      field.role === "listbox") &&
+      field.tag !== "input" &&
+      field.tag !== "select")
+  );
+}
+
+function llmFieldDescriptor(field: FormFieldDescriptor): LlmFieldDescriptor {
+  return {
+    fieldId: field.fieldId,
+    tag: field.tag,
+    controlKind: field.controlKind,
+    role: field.role,
+    type: field.type,
+    name: field.name,
+    id: field.id,
+    label: isPotentiallyDynamicControlLabel(field) ? undefined : field.label,
+    ariaLabel: field.ariaLabel,
+    placeholder: field.placeholder,
+    autocomplete: field.autocomplete,
+    required: field.required,
+    options: field.options ? [...field.options] : undefined,
+    optionDetails: field.optionDetails?.map((option) => ({
+      label: option.label,
+      value: option.value,
+      disabled: option.disabled
+    })),
+    multiple: field.multiple,
+    disabled: field.disabled,
+    repeatKind: field.repeatKind,
+    repeatIndex: field.repeatIndex,
+    repeatItemRef: field.repeatItemRef,
+    repeatSectionId: field.repeatSectionId,
+    sectionHeading: field.sectionHeading
+  };
+}
+
 function outputText(body: ResponsesBody) {
   if (body.output_text?.trim()) return body.output_text.trim();
   for (const item of body.output || []) {
@@ -282,12 +472,16 @@ export async function mapFormFields(env: Env, fields: FormFieldDescriptor[]) {
   for (const field of fields) {
     const known = deterministicFieldMapping(field);
     if (known) results.set(field.fieldId, known);
-    else if (field.tag !== "button") ambiguous.push(field);
+    else if (field.tag !== "button" && field.controlKind !== "button") {
+      ambiguous.push(field);
+    }
   }
 
   if (ambiguous.length === 0 || !env.OPENAI_API_KEY?.trim()) {
     return fields
-      .filter((field) => field.tag !== "button")
+      .filter(
+        (field) => field.tag !== "button" && field.controlKind !== "button"
+      )
       .map(
         (field) =>
           results.get(field.fieldId) || {
@@ -321,7 +515,7 @@ export async function mapFormFields(env: Env, fields: FormFieldDescriptor[]) {
           role: "user",
           content: JSON.stringify({
             allowedKeys: ALLOWED_PROFILE_KEYS,
-            fields: ambiguous
+            fields: ambiguous.map(llmFieldDescriptor)
           })
         }
       ],
@@ -360,7 +554,7 @@ export async function mapFormFields(env: Env, fields: FormFieldDescriptor[]) {
   }
 
   return fields
-    .filter((field) => field.tag !== "button")
+    .filter((field) => field.tag !== "button" && field.controlKind !== "button")
     .map(
       (field) =>
         results.get(field.fieldId) || {

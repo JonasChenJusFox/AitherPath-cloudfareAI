@@ -96,9 +96,18 @@ const resumeResponseSchema = {
           company: { type: "string" },
           title: { type: "string" },
           description: { type: "string" },
-          technologies: { type: "array", items: { type: "string" } }
+          technologies: { type: "array", items: { type: "string" } },
+          startDate: nullableString,
+          endDate: nullableString
         },
-        required: ["company", "title", "description", "technologies"]
+        required: [
+          "company",
+          "title",
+          "description",
+          "technologies",
+          "startDate",
+          "endDate"
+        ]
       }
     }
   },
@@ -235,7 +244,9 @@ function normalizeModelProfile(value: unknown) {
                 company,
                 title,
                 description,
-                technologies: stringList(entry?.technologies)
+                technologies: stringList(entry?.technologies),
+                startDate: optionalValue(entry?.startDate),
+                endDate: optionalValue(entry?.endDate)
               }
             : null;
         })

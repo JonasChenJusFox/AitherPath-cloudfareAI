@@ -56,7 +56,9 @@ export const resumeProfileSchema = z
           company: text(200),
           title: text(160),
           description: text(1600),
-          technologies: z.array(text(80)).max(30).default([])
+          technologies: z.array(text(80)).max(30).default([]),
+          startDate: optionalText(40),
+          endDate: optionalText(40)
         })
       )
       .max(40)

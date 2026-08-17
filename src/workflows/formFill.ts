@@ -63,6 +63,11 @@ const MAX_PAGE_CYCLES = 20;
 // arrive before that reusable context can be collected.
 export const INTERRUPT_TIMEOUT = "8 minutes";
 
+export type BrowserRetryPhase =
+  | "observe_and_fill"
+  | "next_click"
+  | "add_repeat";
+
 function plainJson<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }
@@ -81,11 +86,26 @@ function durableBrowserResult(value: BrowserResult) {
     // not duplicate them inside every durable browser-step result.
     fields: value.fields.map((field) => {
       const { value: _value, ...safeField } = field;
-      const { currentValue: _currentValue, ...descriptor } = field.descriptor;
-      return { ...safeField, descriptor };
+      const {
+        currentValue: _currentValue,
+        selectedValues: _selectedValues,
+        checked: _checked,
+        optionDetails,
+        ...descriptor
+      } = field.descriptor;
+      return {
+        ...safeField,
+        descriptor: {
+          ...descriptor,
+          optionDetails: optionDetails?.map(
+            ({ selected: _selected, ...option }) => option
+          )
+        }
+      };
     }),
     filled: value.filled,
     errors: value.errors,
+    operations: value.operations,
     nextAction: value.nextAction,
     waitingFields: value.waitingFields,
     interruption: value.interruption,
@@ -110,7 +130,7 @@ export function shouldReplaceBrowserSession(error: unknown) {
 }
 
 export function shouldReplaceBrowserSessionForRetry(
-  phase: "observe_and_fill" | "next_click",
+  phase: BrowserRetryPhase,
   error: unknown,
   isDemo: boolean
 ) {
@@ -118,6 +138,14 @@ export function shouldReplaceBrowserSessionForRetry(
     shouldReplaceBrowserSession(error) &&
     (phase === "observe_and_fill" || isDemo)
   );
+}
+
+export function isSamePageStructuralAction(result: ApplicationPageResult) {
+  return result.nextAction.kind === "add_repeat";
+}
+
+export function browserActionMayHaveActed(phase: BrowserRetryPhase) {
+  return phase === "next_click" || phase === "add_repeat";
 }
 
 export function isRecoverableBrowserError(error: unknown) {
@@ -167,6 +195,9 @@ export class FormFillWorkflow extends AgentWorkflow<
     let browserSessionId: string | undefined;
     let answers: Record<string, string> = {};
     let interruptSequence = 0;
+    // Rebuilt deterministically when the workflow replays. An uncertain Add
+    // action is never clicked a second time with the same observed count.
+    const attemptedAddOperationKeys = new Set<string>();
 
     const complete = async (
       status: ApplicationStatus,
@@ -270,7 +301,7 @@ export class FormFillWorkflow extends AgentWorkflow<
 
     const pauseForRetry = async (
       error: unknown,
-      phase: "observe_and_fill" | "next_click",
+      phase: BrowserRetryPhase,
       pageIndex: number,
       cycle: number
     ): Promise<
@@ -284,7 +315,7 @@ export class FormFillWorkflow extends AgentWorkflow<
           {
             phase,
             error: errorMessage(error),
-            mayHaveActed: phase === "next_click"
+            mayHaveActed: browserActionMayHaveActed(phase)
           },
           pageIndex,
           cycle
@@ -305,7 +336,9 @@ export class FormFillWorkflow extends AgentWorkflow<
         message:
           phase === "next_click"
             ? "The Next action may have completed, but its result could not be confirmed. Retry will inspect the page before taking another action."
-            : "The browser step failed after bounded retries. The workflow is paused and can resume from this checkpoint."
+            : phase === "add_repeat"
+              ? "The Add section action may have completed, but its new item count could not be confirmed. Retry will inspect the same page and will not repeat the same click blindly."
+              : "The browser step failed after bounded retries. The workflow is paused and can resume from this checkpoint."
       });
       const retry = await waitForInterrupt<RetryEvent>(
         `wait-for-retry-${pageIndex}-${cycle}-${interruptId}`,
@@ -576,20 +609,84 @@ export class FormFillWorkflow extends AgentWorkflow<
           continue;
         }
 
+        if (isSamePageStructuralAction(observed)) {
+          const action = observed.nextAction;
+          const operationKey = action.operationKey?.trim();
+
+          // A failed external click is ambiguous: it may have reached the ATS
+          // even when its response was lost. Re-observation normally produces
+          // a new count/operation key. If the exact old key remains, fail
+          // closed instead of creating a duplicate education/work block.
+          if (operationKey && attemptedAddOperationKeys.has(operationKey)) {
+            const review = await pauseForManualReview(
+              "The same Add section action is still visible after an uncertain result. Inspect the existing Live View; it will not be clicked again automatically.",
+              pageIndex,
+              cycle,
+              false
+            );
+            if (!review.resumed) return review.outcome;
+            continue;
+          }
+
+          try {
+            if (
+              !operationKey ||
+              !action.locatorHint?.trim() ||
+              !Number.isInteger(action.expectedCountBefore) ||
+              !Number.isInteger(action.expectedCount) ||
+              (action.expectedCountBefore ?? -1) < 0 ||
+              action.expectedCount !== (action.expectedCountBefore || 0) + 1
+            ) {
+              throw new Error(
+                "The repeatable section action is missing its durable count guard."
+              );
+            }
+
+            attemptedAddOperationKeys.add(operationKey);
+            const added = (await step.do(
+              `add-repeat-once-${pageIndex}-${cycle}`,
+              // Adding a repeatable block mutates an external dynamic form.
+              // Zero automatic retries prevents duplicate experience or
+              // education sections when a successful click loses its reply.
+              { retries: { limit: 0, delay: "1 second" } },
+              async () =>
+                durableBrowserResult(
+                  await (
+                    this.agent as unknown as WorkflowAgent
+                  ).workflowProcessApplicationPage({
+                    runId: input.runId,
+                    ownerName: input.ownerName,
+                    url: currentUrl,
+                    pageIndex,
+                    browserSessionId,
+                    answers,
+                    advance: true,
+                    ...approvalContext(observed)
+                  })
+                )
+            )) as DurableBrowserResult;
+            browserSessionId = added.browserSessionId;
+            currentUrl = added.url;
+            await this.agent.workflowRecordApplicationPage(input.runId, added);
+          } catch (error) {
+            const retry = await pauseForRetry(
+              error,
+              "add_repeat",
+              pageIndex,
+              cycle
+            );
+            if (!retry.resumed) return retry.outcome;
+            if (retry.replaceSession) browserSessionId = undefined;
+            continue;
+          }
+
+          // Adding a block is a same-page structural mutation, not navigation.
+          // Observe the rebuilt DOM and re-plan before filling or adding again.
+          continue;
+        }
+
         if (observed.nextAction.kind === "submit") {
           const context = approvalContext(observed);
-          const approvalToken = (await step.do(
-            `prepare-final-approval-${pageIndex}-${cycle}`,
-            { retries: { limit: 0, delay: "1 second" } },
-            async () => {
-              const token = crypto.randomUUID();
-              await this.agent.workflowSetApplicationApproval(
-                input.runId,
-                token
-              );
-              return token;
-            }
-          )) as string;
           let interruptId: string;
           try {
             interruptId = await createInterrupt(
@@ -617,6 +714,27 @@ export class FormFillWorkflow extends AgentWorkflow<
             message:
               "The form reached its final Submit action. Explicit one-time approval is required."
           });
+          let approvalToken: string;
+          try {
+            approvalToken = (await step.do(
+              `prepare-final-approval-${pageIndex}-${cycle}-${interruptId}`,
+              { retries: { limit: 0, delay: "1 second" } },
+              async () => {
+                const token = crypto.randomUUID();
+                await this.agent.workflowSetApplicationApproval(
+                  input.runId,
+                  token,
+                  interruptId
+                );
+                return token;
+              }
+            )) as string;
+          } catch {
+            return complete(
+              "failed",
+              "The application could not bind a one-time approval to the current checkpoint. It was not submitted."
+            );
+          }
           const approval = await waitForInterrupt<ApprovalEvent>(
             `wait-for-approval-${pageIndex}-${cycle}-${interruptId}`,
             `application-approval-${input.runId}-${interruptId}`,
@@ -654,6 +772,7 @@ export class FormFillWorkflow extends AgentWorkflow<
                     answers,
                     submitApproved: true,
                     approvalToken,
+                    approvalInterruptId: interruptId,
                     ...context
                   })
                 )

@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import type { ApplicationPageResult } from "../applications/types";
 
@@ -8,7 +9,9 @@ vi.mock("agents/workflows", () => ({
 import {
   INTERRUPT_TIMEOUT,
   approvalContext,
+  browserActionMayHaveActed,
   hasConfirmedSubmission,
+  isSamePageStructuralAction,
   isApprovalContextMismatch,
   isRecoverableBrowserError,
   isWorkflowTimeout,
@@ -95,6 +98,24 @@ describe("form-fill workflow error classification", () => {
         false
       )
     ).toBe(false);
+  });
+
+  it("treats Add section as an uncertain same-session action", () => {
+    expect(browserActionMayHaveActed("add_repeat")).toBe(true);
+    expect(
+      shouldReplaceBrowserSessionForRetry(
+        "add_repeat",
+        new Error("The session expired."),
+        false
+      )
+    ).toBe(false);
+    expect(
+      shouldReplaceBrowserSessionForRetry(
+        "add_repeat",
+        new Error("The session expired."),
+        true
+      )
+    ).toBe(true);
   });
 
   it.each([
@@ -184,6 +205,28 @@ describe("form-fill workflow approval context", () => {
     ).toBe("invalid:");
   });
 
+  it("binds a repeatable-section Add to its observed count and operation key", () => {
+    const result = applicationPageResult({
+      nextAction: {
+        kind: "add_repeat",
+        label: "Add another experience",
+        locatorHint: "#add-experience",
+        repeatKind: "experience",
+        expectedCountBefore: 1,
+        expectedCount: 2,
+        operationKey: "experience:add:1:2"
+      }
+    });
+
+    expect(isSamePageStructuralAction(result)).toBe(true);
+    expect(approvalContext(result).expectedAction).toEqual(result.nextAction);
+    expect(
+      isSamePageStructuralAction(
+        applicationPageResult({ nextAction: { kind: "next" } })
+      )
+    ).toBe(false);
+  });
+
   it.each([
     new Error("Approval context mismatch: page fingerprint changed."),
     "approval context mismatch: submit action changed"
@@ -193,5 +236,63 @@ describe("form-fill workflow approval context", () => {
 
   it("does not treat an ordinary provider failure as approval drift", () => {
     expect(isApprovalContextMismatch("The browser disconnected.")).toBe(false);
+  });
+});
+
+describe("form-fill repeatable-section durability regression", () => {
+  it("executes Add as a zero-retry same-page durable step", () => {
+    const source = readFileSync(
+      new URL("./formFill.ts", import.meta.url),
+      "utf8"
+    );
+    const branch = source.slice(
+      source.indexOf("if (isSamePageStructuralAction(observed))"),
+      source.indexOf('if (observed.nextAction.kind === "submit")')
+    );
+
+    expect(branch).toContain("add-repeat-once-");
+    expect(branch).toContain('retries: { limit: 0, delay: "1 second" }');
+    expect(branch).toContain('"add_repeat"');
+    expect(branch).toContain("workflowRecordApplicationPage");
+    expect(branch).not.toContain("advanced = true");
+    expect(branch.trimEnd().endsWith("}")).toBe(true);
+  });
+
+  it("keeps value-free operation verification across the durable boundary", () => {
+    const source = readFileSync(
+      new URL("./formFill.ts", import.meta.url),
+      "utf8"
+    );
+
+    expect(source).toContain("operations: value.operations");
+  });
+});
+
+describe("form-fill final-approval checkpoint regression", () => {
+  it("persists the checkpoint and waiting state before minting its one-time token", () => {
+    const source = readFileSync(
+      new URL("./formFill.ts", import.meta.url),
+      "utf8"
+    );
+    const branch = source.slice(
+      source.indexOf('if (observed.nextAction.kind === "submit")'),
+      source.indexOf("browserSessionId = submission.browserSessionId")
+    );
+    const checkpoint = branch.indexOf(
+      'createInterrupt(\n              "final_approval"'
+    );
+    const waitingState = branch.indexOf('status: "waiting_for_approval"');
+    const token = branch.indexOf("const token = crypto.randomUUID()");
+    const binding = branch.indexOf("workflowSetApplicationApproval(");
+
+    expect(checkpoint).toBeGreaterThanOrEqual(0);
+    expect(waitingState).toBeGreaterThan(checkpoint);
+    expect(token).toBeGreaterThan(waitingState);
+    expect(binding).toBeGreaterThan(token);
+    expect(branch).toContain(
+      "input.runId,\n                  token,\n                  interruptId"
+    );
+    expect(branch).toContain('retries: { limit: 0, delay: "1 second" }');
+    expect(branch).toContain("approvalInterruptId: interruptId");
   });
 });

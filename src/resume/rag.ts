@@ -4,6 +4,11 @@ import type { ResumeProfile, ResumeVectorChunk } from "./types";
 
 const DEFAULT_EMBEDDING_MODEL = "text-embedding-3-small";
 
+function factualDateRange(startDate?: string, endDate?: string) {
+  if (!startDate && !endDate) return "";
+  return `${startDate || "not stated"} to ${endDate || "not stated"}`;
+}
+
 function getEmbeddingModel(env: Env) {
   const apiKey = env.OPENAI_API_KEY?.trim();
   if (!apiKey || !env.MEMORY_INDEX) return null;
@@ -45,15 +50,17 @@ export function resumeChunks(
     });
   }
   for (const item of profile.education) {
+    const dates = factualDateRange(item.startDate, item.endDate);
     chunks.push({
       kind: "education",
-      text: `Education: ${item.school}${item.degree ? `, ${item.degree}` : ""}${item.field ? ` in ${item.field}` : ""}`
+      text: `Education: ${item.school}${item.degree ? `, ${item.degree}` : ""}${item.field ? ` in ${item.field}` : ""}${dates ? `. Dates: ${dates}` : ""}`
     });
   }
   for (const item of profile.experience) {
+    const dates = factualDateRange(item.startDate, item.endDate);
     chunks.push({
       kind: "experience",
-      text: `Experience: ${item.title} at ${item.company}. ${item.description}. Technologies: ${item.technologies.join(", ")}`
+      text: `Experience: ${item.title} at ${item.company}${dates ? ` (${dates})` : ""}. ${item.description}. Technologies: ${item.technologies.join(", ")}`
     });
   }
   return chunks;

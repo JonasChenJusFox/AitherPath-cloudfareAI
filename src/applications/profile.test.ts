@@ -5,7 +5,7 @@ import type { ResumeProfile } from "../resume/types";
 
 const resume: ResumeProfile = {
   name: "Ada Lovelace",
-  skills: [{ name: "TypeScript" }],
+  skills: [{ name: "TypeScript" }, { name: "Cloudflare Workers" }],
   projects: [],
   education: [
     {
@@ -20,7 +20,9 @@ const resume: ResumeProfile = {
       company: "AitherPath",
       title: "Backend Engineer",
       description: "Built APIs",
-      technologies: ["TypeScript"]
+      technologies: ["TypeScript"],
+      startDate: "2024-01",
+      endDate: "2026-06"
     }
   ]
 };
@@ -40,6 +42,11 @@ describe("application applicant profile", () => {
     expect(profileValue(profile, "education.field")).toBe("Computer Science");
     expect(profileValue(profile, "work.currentCompany")).toBe("AitherPath");
     expect(profileValue(profile, "work.currentTitle")).toBe("Backend Engineer");
+    expect(profileValue(profile, "work.startDate")).toBe("2024-01");
+    expect(profileValue(profile, "work.endDate")).toBe("2026-06");
+    expect(profileValue(profile, "resume.skills")).toBe(
+      "TypeScript, Cloudflare Workers"
+    );
   });
 
   it("uses only dedicated exact keys for sensitive demographics", () => {
@@ -58,5 +65,19 @@ describe("application applicant profile", () => {
     expect(
       profileValue(profile, "preferences.favoriteProgrammingLanguage")
     ).toBeUndefined();
+  });
+
+  it("uses an explicit reusable availability date without deriving one", () => {
+    expect(
+      profileValue(buildApplicantProfile(resume, []), "work.availableDate")
+    ).toBeUndefined();
+    expect(
+      profileValue(
+        buildApplicantProfile(resume, [
+          memory("profile:work:available_date", "2026-09-01")
+        ]),
+        "work.availableDate"
+      )
+    ).toBe("2026-09-01");
   });
 });

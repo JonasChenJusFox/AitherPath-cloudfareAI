@@ -1,8 +1,24 @@
 import { ApiError } from "../utils/api";
 import { retrieveRelevantMemories } from "../agent/memoryRag";
 import { detectHumanChallenge } from "./challenge";
+import {
+  detectControlKind,
+  expectedCheckState,
+  matchControlOption,
+  normalizeDateValue,
+  parseMultiSelectValues,
+  verifyControlState,
+  type ActualControlState,
+  type ControlKind,
+  type ExpectedControlState
+} from "./controlAdapters";
 import { mapFormFields } from "./fieldMapper";
 import { isExplicitPermanentProfileKey, profileValue } from "./profile";
+import {
+  planRepeatableSection,
+  type AddRepeatableItemAction,
+  type RepeatableSectionDescriptor
+} from "./repeatableSections";
 import {
   applicationQuestionText,
   parseSavedAnswerMemory,
@@ -10,11 +26,15 @@ import {
 } from "./savedAnswers";
 import type {
   ApplicantProfile,
+  ApplicationOperation,
   ApplicationPageResult,
   ApplicationWaitingField,
   AtsKind,
   FieldMapping,
+  FormOptionDescriptor,
   FormFieldDescriptor,
+  FormControlKind,
+  RepeatSectionKind,
   ResolvedField,
   SavedAnswerCandidate
 } from "./types";
@@ -60,6 +80,61 @@ function hashString(value: string) {
     hash = Math.imul(hash, 16777619);
   }
   return (hash >>> 0).toString(36);
+}
+
+/**
+ * Plan one custom-listbox choice without toggling an option that is already
+ * selected.  Keeping this pure makes the idempotency rule independently
+ * testable from Browser Run.
+ */
+export function planCustomOptionInteraction(
+  requestedValue: string,
+  options: FormOptionDescriptor[]
+) {
+  const match = matchControlOption(requestedValue, options);
+  if (!match.option || match.ambiguous) {
+    throw new Error("No unambiguous custom-dropdown option matched.");
+  }
+  return {
+    index: match.index,
+    label: match.option.label,
+    shouldClick: options[match.index]?.selected !== true
+  };
+}
+
+/** Playwright expects one option for a single select and an array for multiple. */
+export function nativeSelectOptionArgument<T>(
+  selected: T[],
+  multiple: boolean
+) {
+  return multiple ? selected : selected[0];
+}
+
+/** Repeat-item suffixes vary between zero- and one-based ATS implementations. */
+export function repeatIndexesInDomOrder(
+  fields: Array<{
+    repeatKind?: string;
+    repeatItemRef?: string;
+    controlKind?: FormControlKind;
+  }>
+) {
+  const indexes = new Map<string, number>();
+  return fields.map((field) => {
+    if (
+      (field.repeatKind !== "education" && field.repeatKind !== "experience") ||
+      !field.repeatItemRef
+    ) {
+      return undefined;
+    }
+    const key = `${field.repeatKind}:${field.repeatItemRef}`;
+    if (!indexes.has(key)) {
+      const existing = [...indexes.keys()].filter((candidate) =>
+        candidate.startsWith(`${field.repeatKind}:`)
+      ).length;
+      indexes.set(key, existing);
+    }
+    return indexes.get(key);
+  });
 }
 
 /** Stable across rescans of the same form, unlike a DOM-array index. */
@@ -231,7 +306,7 @@ async function activePage(
 export async function discoverFormFields(page: Page) {
   const raw = await page
     .locator(
-      'input, textarea, select, button, [role="combobox"], [contenteditable="true"]'
+      'input, textarea, select, button, [role="button"], [role="combobox"], [role="radio"], [role="checkbox"], [role="switch"], [contenteditable="true"]'
     )
     .evaluateAll((elements) => {
       const visible = (element: Element) => {
@@ -258,20 +333,57 @@ export async function discoverFormFields(page: Page) {
             required?: boolean;
             autocomplete?: string;
             options?: HTMLOptionsCollection;
+            multiple?: boolean;
+            checked?: boolean;
+            disabled?: boolean;
+            readOnly?: boolean;
+            files?: FileList;
           };
           const id = html.id || undefined;
           const name = html.name || undefined;
-          const labelled = id
-            ? document.querySelector(`label[for="${CSS.escape(id)}"]`)
-            : html.closest("label");
+          const role = html.getAttribute("role") || undefined;
+          const ariaControls = html.getAttribute("aria-controls") || undefined;
+          const ariaHasPopup = html.getAttribute("aria-haspopup") || undefined;
+          const staticText = (source: Element | null | undefined) => {
+            if (!source) return "";
+            const clone = source.cloneNode(true) as HTMLElement;
+            clone
+              .querySelectorAll(
+                'input, textarea, select, button, [role="combobox"], [role="listbox"], [contenteditable="true"], [data-aitherpath-dynamic-value]'
+              )
+              .forEach((candidate) => candidate.remove());
+            return (clone.textContent || "").replace(/\s+/g, " ").trim();
+          };
+          const labelled =
+            (id
+              ? document.querySelector(`label[for="${CSS.escape(id)}"]`)
+              : null) || html.closest("label");
           const siblingLabel =
             html.previousElementSibling?.matches("label") === true
               ? html.previousElementSibling
               : html.nextElementSibling?.matches("label") === true
                 ? html.nextElementSibling
                 : null;
+          const ariaLabelledText = (html.getAttribute("aria-labelledby") || "")
+            .split(/\s+/)
+            .filter(Boolean)
+            .flatMap((reference) => {
+              const source = document.getElementById(reference);
+              // A referenced descendant is normally the trigger's mutable
+              // display value (for example, "3 skills selected").
+              return source && !html.contains(source)
+                ? [staticText(source)]
+                : [];
+            })
+            .filter(Boolean)
+            .join(" ");
+          const mutableDisplayControl =
+            /^(?:combobox|listbox)$/i.test(role || "") ||
+            /^(?:listbox|menu)$/i.test(ariaHasPopup || "") ||
+            html.getAttribute("data-multiselect") === "true" ||
+            html.isContentEditable;
           const actionLabel =
-            html.tagName === "BUTTON"
+            html.tagName === "BUTTON" && !mutableDisplayControl
               ? html.textContent
               : html.tagName === "INPUT" &&
                   /^(?:button|submit)$/i.test(html.type || "")
@@ -280,65 +392,294 @@ export async function discoverFormFields(page: Page) {
           const heading = html
             .closest("fieldset, section, form, div")
             ?.querySelector("legend, h1, h2, h3, h4");
-          const locatorHint = id
-            ? `#${cssEscape(id)}`
-            : name
-              ? `${html.tagName.toLowerCase()}[name="${name.replace(/"/g, '\\"')}"]`
-              : `[data-aitherpath-field="${index}"]`;
-          if (!id && !name)
-            html.setAttribute("data-aitherpath-field", String(index));
+          const labelledText = staticText(labelled);
+          const siblingLabelText = staticText(siblingLabel);
+          const headingText = staticText(heading);
+          const staticLabel =
+            labelledText ||
+            siblingLabelText ||
+            ariaLabelledText ||
+            html.getAttribute("aria-label") ||
+            actionLabel ||
+            undefined;
+          const safeNearbyText = [
+            labelledText,
+            siblingLabelText,
+            ariaLabelledText,
+            headingText
+          ]
+            .filter(Boolean)
+            .filter(
+              (value, position, values) => values.indexOf(value) === position
+            )
+            .join(" ");
+          const idSelector = id ? `#${cssEscape(id)}` : undefined;
+          const nameSelector = name
+            ? `${html.tagName.toLowerCase()}[name="${name.replace(/"/g, '\\"')}"]`
+            : undefined;
+          let locatorHint = idSelector || nameSelector;
+          if (!locatorHint) {
+            const marker =
+              html.getAttribute("data-aitherpath-field") || `control-${index}`;
+            html.setAttribute("data-aitherpath-field", marker);
+            locatorHint = `[data-aitherpath-field="${marker}"]`;
+          }
+          const locatorIndex = Array.from(
+            document.querySelectorAll(locatorHint)
+          ).indexOf(html);
+          const explicitRepeatRoot = html.closest(
+            "[data-aitherpath-repeat-kind], [data-repeatable-item], [data-repeatable-section]"
+          ) as HTMLElement | null;
+          const declaredRepeatKind =
+            html.getAttribute("data-repeatable-add") ||
+            explicitRepeatRoot?.getAttribute("data-repeatable-item") ||
+            explicitRepeatRoot?.getAttribute("data-repeatable-section") ||
+            explicitRepeatRoot?.dataset.aitherpathRepeatKind;
+          const repeatContext = [
+            declaredRepeatKind,
+            explicitRepeatRoot?.id,
+            explicitRepeatRoot?.className,
+            id,
+            name,
+            labelledText,
+            siblingLabelText,
+            headingText,
+            html.getAttribute("data-testid"),
+            html.getAttribute("data-qa"),
+            staticLabel
+          ]
+            .filter(Boolean)
+            .join(" ");
+          const repeatKind = /education|school|college|university/i.test(
+            repeatContext
+          )
+            ? "education"
+            : /experience|employment|work\s*history|employer/i.test(
+                  repeatContext
+                )
+              ? "experience"
+              : undefined;
+          const repeatItemRoot = repeatKind
+            ? (html.closest(
+                `[data-aitherpath-repeat-item], [data-repeat-item], [data-${repeatKind}-item], [data-repeatable-item="${repeatKind}"]`
+              ) as HTMLElement | null)
+            : null;
+          const indexedRepeatItem = `${name || ""} ${id || ""}`.match(
+            /(?:education|experience|employment)[^\d]*(\d+)/i
+          )?.[1];
+          const declaredRepeatItemIndex =
+            repeatItemRoot?.getAttribute("data-item-index");
+          const repeatItemRef =
+            repeatItemRoot?.getAttribute("data-aitherpath-repeat-item") ||
+            repeatItemRoot?.getAttribute("data-repeat-item") ||
+            (repeatItemRoot
+              ? `${repeatKind}-item-${declaredRepeatItemIndex || index}`
+              : indexedRepeatItem
+                ? `${repeatKind}-item-${indexedRepeatItem}`
+                : undefined);
+          if (repeatItemRoot && repeatItemRef) {
+            repeatItemRoot.setAttribute(
+              "data-aitherpath-repeat-item",
+              repeatItemRef
+            );
+          }
+          const controlledElement = ariaControls
+            ? document.getElementById(ariaControls)
+            : null;
+          const isMultiSelect =
+            Boolean(html.multiple) ||
+            html.getAttribute("data-multiselect") === "true" ||
+            controlledElement?.getAttribute("aria-multiselectable") === "true";
+          const optionDetails = html.options
+            ? Array.from(html.options).map((option) => ({
+                label: option.textContent || "",
+                value: option.value,
+                selected: option.selected,
+                disabled: option.disabled
+              }))
+            : undefined;
           return {
             tag: html.tagName.toLowerCase(),
+            role,
             type: html.type || undefined,
             name,
             id,
-            label:
-              actionLabel ||
-              labelled?.textContent ||
-              siblingLabel?.textContent ||
-              undefined,
+            label: staticLabel,
             ariaLabel: html.getAttribute("aria-label") || undefined,
             placeholder: html.getAttribute("placeholder") || undefined,
             autocomplete: html.autocomplete || undefined,
             required:
               Boolean(html.required) ||
               html.getAttribute("aria-required") === "true",
-            options: html.options
-              ? Array.from(html.options).map(
-                  (option) => option.textContent || ""
-                )
+            options: optionDetails?.map((option) => option.label),
+            optionDetails,
+            multiple:
+              isMultiSelect ||
+              html.getAttribute("aria-multiselectable") === "true",
+            checked:
+              typeof html.checked === "boolean"
+                ? html.checked
+                : html.getAttribute("aria-checked") === "true",
+            disabled:
+              Boolean(html.disabled) ||
+              html.getAttribute("aria-disabled") === "true",
+            readOnly:
+              Boolean(html.readOnly) ||
+              html.getAttribute("aria-readonly") === "true",
+            ariaExpanded: html.hasAttribute("aria-expanded")
+              ? html.getAttribute("aria-expanded") === "true"
               : undefined,
-            sectionHeading: heading?.textContent || undefined,
-            nearbyText:
-              html.parentElement?.textContent?.slice(0, 500) || undefined,
+            ariaControls,
+            ariaHasPopup,
+            ariaInvalid:
+              html.getAttribute("aria-invalid") === "true" || undefined,
+            contentEditable: html.isContentEditable,
+            selectedValues: optionDetails
+              ?.filter((option) => option.selected)
+              .map((option) => option.label),
+            sectionHeading: headingText || undefined,
+            // Parent text can contain answers from sibling controls. Retain
+            // only associated, value-free semantic text.
+            nearbyText: safeNearbyText || undefined,
             currentValue: html.value || undefined,
-            locatorHint
+            locatorHint,
+            locatorIndex: Math.max(0, locatorIndex),
+            repeatKind,
+            repeatItemRef,
+            repeatItemIndex:
+              declaredRepeatItemIndex !== undefined &&
+              declaredRepeatItemIndex !== null &&
+              Number.isInteger(Number(declaredRepeatItemIndex))
+                ? Number(declaredRepeatItemIndex)
+                : undefined,
+            repeatSectionId: repeatKind ? `repeat-${repeatKind}` : undefined
           };
         });
     });
 
   const occurrences = new Map<string, number>();
-  return raw.map((field) => {
+  const repeatOccurrences = new Map<string, number>();
+  const repeatItemIndexes = repeatIndexesInDomOrder(raw);
+  return raw.map((field, fieldIndex) => {
+    const repeatKind: RepeatSectionKind | undefined =
+      field.repeatKind === "education" || field.repeatKind === "experience"
+        ? field.repeatKind
+        : undefined;
+    const normalizedTag =
+      field.role === "button"
+        ? ("button" as const)
+        : field.tag === "button" &&
+            /^(?:combobox|listbox|radio|checkbox|switch)$/i.test(
+              field.role || ""
+            )
+          ? ("other" as const)
+          : ["input", "textarea", "select", "button"].includes(field.tag)
+            ? (field.tag as FormFieldDescriptor["tag"])
+            : ("other" as const);
     const descriptor = {
       ...field,
-      tag: ["input", "textarea", "select", "button"].includes(field.tag)
-        ? (field.tag as FormFieldDescriptor["tag"])
-        : ("other" as const),
+      tag: normalizedTag,
+      repeatKind,
       label: clean(field.label),
       ariaLabel: clean(field.ariaLabel),
       placeholder: clean(field.placeholder),
       sectionHeading: clean(field.sectionHeading),
       nearbyText: clean(field.nearbyText),
-      options: field.options?.map(clean).filter(Boolean)
+      options: field.options?.map(clean).filter(Boolean),
+      optionDetails: field.optionDetails
+        ?.map((option) => ({ ...option, label: clean(option.label) }))
+        .filter((option) => Boolean(option.label))
     };
+    const controlKind = descriptorControlKind(descriptor);
     const baseId = stableFieldId(descriptor);
     const occurrence = occurrences.get(baseId) || 0;
     occurrences.set(baseId, occurrence + 1);
+    let repeatIndex: number | undefined;
+    if (repeatKind && controlKind !== "button") {
+      if (field.repeatItemRef) {
+        // Numeric suffixes and data-item-index attributes are not trustworthy:
+        // some ATS pages start at 0 and others at 1. DOM item order is the
+        // stable zero-based index into the structured resume arrays.
+        repeatIndex = repeatItemIndexes[fieldIndex];
+      } else {
+        const semantic = clean(
+          field.label || field.ariaLabel || field.name || field.id
+        )
+          .toLowerCase()
+          .replace(/\d+/g, "#");
+        const repeatKey = `${repeatKind}:${semantic}`;
+        repeatIndex = repeatOccurrences.get(repeatKey) || 0;
+        repeatOccurrences.set(repeatKey, repeatIndex + 1);
+      }
+    }
     return {
       ...descriptor,
+      controlKind,
+      repeatKind,
+      repeatIndex,
+      repeatItemRef:
+        field.repeatItemRef ||
+        (repeatKind !== undefined && repeatIndex !== undefined
+          ? `${repeatKind}-item-${repeatIndex}`
+          : undefined),
       fieldId: stableFieldId(descriptor, occurrence)
     };
   }) satisfies FormFieldDescriptor[];
+}
+
+export function descriptorControlKind(
+  field: Pick<
+    FormFieldDescriptor,
+    | "tag"
+    | "type"
+    | "role"
+    | "label"
+    | "ariaLabel"
+    | "placeholder"
+    | "ariaHasPopup"
+    | "multiple"
+    | "contentEditable"
+  >
+): FormControlKind {
+  const kind = detectControlKind({
+    tag: field.tag,
+    type: field.type,
+    role: field.role,
+    label: field.label,
+    ariaLabel: field.ariaLabel,
+    placeholder: field.placeholder,
+    ariaHasPopup: field.ariaHasPopup,
+    multiple: field.multiple,
+    contentEditable: field.contentEditable
+  });
+  if (kind === "native-select") return "native_select";
+  if (kind === "multi-select") {
+    return field.tag === "select" ? "native_multiselect" : "multiselect";
+  }
+  if (kind === "month" || kind === "date") return "date";
+  if (kind === "listbox") return "combobox";
+  if (kind === "radio-group") return "radio";
+  if (kind === "checkbox-group") return "checkbox";
+  if (
+    kind === "text" ||
+    kind === "textarea" ||
+    kind === "checkbox" ||
+    kind === "radio" ||
+    kind === "combobox" ||
+    kind === "file" ||
+    kind === "contenteditable" ||
+    kind === "button"
+  ) {
+    return kind;
+  }
+  return "unknown";
+}
+
+/** Scope custom-option discovery and verification to one controlled listbox. */
+export function controlledListboxSelector(ariaControls?: string) {
+  return ariaControls
+    ? `[id="${ariaControls.replace(/"/g, '\\"')}"]`
+    : '[role="listbox"]';
 }
 
 function fieldLabel(field: FormFieldDescriptor) {
@@ -355,6 +696,12 @@ function fieldLabel(field: FormFieldDescriptor) {
 function waitingInputType(
   field: FormFieldDescriptor
 ): ApplicationWaitingField["inputType"] {
+  if (
+    field.controlKind === "multiselect" ||
+    field.controlKind === "native_multiselect"
+  )
+    return "multiselect";
+  if (field.controlKind === "date") return "date";
   if (field.tag === "textarea") return "textarea";
   if (field.tag === "select") return "select";
   if (field.type === "checkbox") return "checkbox";
@@ -520,6 +867,179 @@ export function waitingFieldFor(
   };
 }
 
+/** Resolve repeatable education/work fields from the matching resume row. */
+export function profileValueForDescriptor(
+  profile: ApplicantProfile,
+  key: FieldMapping["canonicalKey"],
+  descriptor: Pick<FormFieldDescriptor, "repeatKind" | "repeatIndex">
+) {
+  const index = descriptor.repeatIndex;
+  if (index !== undefined && descriptor.repeatKind === "education") {
+    const item = profile.resume.education[index];
+    if (item) {
+      const value =
+        key === "education.school"
+          ? item.school
+          : key === "education.degree"
+            ? item.degree
+            : key === "education.field"
+              ? item.field
+              : key === "education.startDate"
+                ? item.startDate
+                : key === "education.endDate"
+                  ? item.endDate
+                  : undefined;
+      if (typeof value === "string" && value.trim()) return value.trim();
+    }
+  }
+  if (index !== undefined && descriptor.repeatKind === "experience") {
+    const item = profile.resume.experience[index];
+    if (item) {
+      const value =
+        key === "work.currentCompany"
+          ? item.company
+          : key === "work.currentTitle"
+            ? item.title
+            : key === "work.description"
+              ? item.description
+              : key === "work.startDate"
+                ? item.startDate
+                : key === "work.endDate"
+                  ? item.endDate
+                  : undefined;
+      if (typeof value === "string" && value.trim()) return value.trim();
+    }
+  }
+  return profileValue(profile, key);
+}
+
+function isActionControl(field: FormFieldDescriptor) {
+  return (
+    field.controlKind === "button" ||
+    field.tag === "button" ||
+    (field.tag === "input" && /^(?:submit|button)$/i.test(field.type || ""))
+  );
+}
+
+export function repeatableSectionsFromFields(
+  fields: FormFieldDescriptor[]
+): RepeatableSectionDescriptor[] {
+  return (["experience", "education"] as const).flatMap((kind) => {
+    const related = fields.filter((field) => field.repeatKind === kind);
+    const itemRefs = [
+      ...new Set(
+        related
+          .filter((field) => !isActionControl(field))
+          .map((field) => field.repeatItemRef)
+          .filter((value): value is string => Boolean(value))
+      )
+    ];
+    const addControl = related.find(
+      (field) =>
+        isActionControl(field) &&
+        /(?:add|another|new).*(?:education|school|experience|employment|work)|(?:education|school|experience|employment|work).*(?:add|another|new)/i.test(
+          fieldLabel(field)
+        )
+    );
+    if (itemRefs.length === 0 && !addControl) return [];
+    return [
+      {
+        sectionId: `repeat-${kind}`,
+        kind,
+        itemRefs,
+        addControl: addControl
+          ? { locatorHint: addControl.locatorHint }
+          : undefined
+      }
+    ];
+  });
+}
+
+export function nextRepeatableAction(
+  fields: FormFieldDescriptor[],
+  profile: ApplicantProfile
+) {
+  for (const section of repeatableSectionsFromFields(fields)) {
+    const plan = planRepeatableSection(section, profile.resume);
+    const add = plan.actions.find(
+      (action): action is AddRepeatableItemAction =>
+        action.kind === "add_repeat"
+    );
+    if (add) return add;
+  }
+  return undefined;
+}
+
+export function countRepeatableItems(
+  fields: FormFieldDescriptor[],
+  kind: RepeatSectionKind
+) {
+  return new Set(
+    fields
+      .filter((field) => field.repeatKind === kind && !isActionControl(field))
+      .map((field) => field.repeatItemRef)
+      .filter((value): value is string => Boolean(value))
+  ).size;
+}
+
+function operationKindForControl(
+  kind: FormControlKind | undefined
+): ApplicationOperation["kind"] {
+  if (kind === "native_select" || kind === "combobox") return "select_one";
+  if (kind === "native_multiselect" || kind === "multiselect")
+    return "select_many";
+  if (kind === "checkbox" || kind === "radio") return "check";
+  if (kind === "file") return "upload";
+  return "fill";
+}
+
+function controlFailureCode(error: unknown) {
+  const message = error instanceof Error ? error.message : String(error);
+  if (/disabled|read-only/i.test(message)) return "CONTROL_NOT_INTERACTABLE";
+  if (/resume pdf|resume file/i.test(message)) return "RESUME_FILE_UNAVAILABLE";
+  if (/option|dropdown/i.test(message)) return "OPTION_MATCH_FAILED";
+  if (/date needs|precision|ambiguous/i.test(message))
+    return "DATE_VALUE_INVALID";
+  if (/expected|did not|verification/i.test(message))
+    return "CONTROL_VERIFICATION_FAILED";
+  return "CONTROL_INTERACTION_FAILED";
+}
+
+function failedControlOperation(
+  field: FormFieldDescriptor,
+  startedAt: number,
+  error: unknown
+): ApplicationOperation {
+  const kind = field.controlKind || descriptorControlKind(field);
+  return {
+    operationId: `operation-${hashString(`${field.fieldId}:failure:${startedAt}`)}`,
+    kind: operationKindForControl(kind),
+    controlKind: kind,
+    fieldId: field.fieldId,
+    verified: false,
+    durationMs: Math.max(0, Date.now() - startedAt),
+    failureCode: controlFailureCode(error)
+  };
+}
+
+/** Plan one checkable without conflating a radio answer with a boolean toggle. */
+export function expectedCheckStateForField(
+  kind: "checkbox" | "radio",
+  field: Pick<FormFieldDescriptor, "label" | "ariaLabel" | "currentValue">,
+  value: string
+) {
+  const isBooleanAnswer = /^(?:yes|no|true|false|1|0|on|off)$/i.test(
+    value.trim()
+  );
+  const matchNamedOption = kind === "radio" || !isBooleanAnswer;
+  return expectedCheckState({
+    kind,
+    value,
+    optionLabel: matchNamedOption ? field.label || field.ariaLabel : undefined,
+    optionValue: matchNamedOption ? field.currentValue : undefined
+  });
+}
+
 async function inspectHumanChallenge(page: Page) {
   const signals = await page.locator("body").evaluate((body) => {
     const visible = (element: Element) => {
@@ -606,9 +1126,26 @@ async function fillLocator(
   field: FormFieldDescriptor,
   value: string,
   profile: ApplicantProfile
-) {
-  const locator = page.locator(field.locatorHint).first();
-  if (field.type === "file") {
+): Promise<ApplicationOperation> {
+  if (field.disabled || field.readOnly) {
+    throw new Error("The control is disabled or read-only.");
+  }
+  const startedAt = Date.now();
+  const locator = page
+    .locator(field.locatorHint)
+    .nth(Math.max(0, field.locatorIndex || 0));
+  const kind = field.controlKind || descriptorControlKind(field);
+  const adapterKind: ControlKind =
+    kind === "native_select"
+      ? "native-select"
+      : kind === "native_multiselect" || kind === "multiselect"
+        ? "multi-select"
+        : kind;
+  let expected: ExpectedControlState;
+  let actual: ActualControlState;
+  let operationKind: ApplicationOperation["kind"] = "fill";
+
+  if (kind === "file") {
     if (!profile.resumeFile || value !== "__aitherpath_resume_file__") {
       throw new Error("The original resume PDF is unavailable.");
     }
@@ -619,27 +1156,202 @@ async function fillLocator(
       mimeType: profile.resumeFile.mediaType,
       buffer: Buffer.from(await object.arrayBuffer())
     });
-  } else if (field.tag === "select") {
-    const options = field.options || [];
-    const exact = options.find(
-      (option) => option.toLowerCase() === value.toLowerCase()
+    operationKind = "upload";
+    expected = { type: "file", fileName: profile.resumeFile.name };
+    actual = {
+      fileNames: await locator.evaluate((element) =>
+        Array.from((element as HTMLInputElement).files || []).map(
+          (file) => file.name
+        )
+      )
+    };
+  } else if (kind === "native_select" || kind === "native_multiselect") {
+    const optionDetails =
+      field.optionDetails || (field.options || []).map((label) => ({ label }));
+    const requested =
+      kind === "native_multiselect"
+        ? parseMultiSelectValues(value, optionDetails)
+        : [value];
+    const matches = requested.map((item) =>
+      matchControlOption(item, optionDetails)
     );
-    await locator.selectOption({ label: exact || value });
-  } else if (field.type === "checkbox" || field.type === "radio") {
-    const shouldCheck = /^(yes|true|1|on)$/i.test(value);
-    if (shouldCheck) await locator.check();
-    else if (field.type === "checkbox") await locator.uncheck();
+    if (matches.some((match) => !match.option || match.ambiguous)) {
+      throw new Error("No unambiguous option matched the saved answer.");
+    }
+    const selected = matches.map((match) => match.option!);
+    const selectOptions = selected.map((option) =>
+      option.value !== undefined
+        ? { value: option.value }
+        : { label: option.label }
+    );
+    await locator.selectOption(
+      nativeSelectOptionArgument(selectOptions, kind === "native_multiselect")
+    );
+    operationKind =
+      kind === "native_multiselect" ? "select_many" : "select_one";
+    expected = {
+      type: "selection",
+      values: selected.map((option) => option.label),
+      multiple: kind === "native_multiselect"
+    };
+    actual = {
+      selectedOptions: await locator.evaluate((element) =>
+        Array.from(
+          (element as unknown as HTMLSelectElement).selectedOptions
+        ).map((option) => option.textContent?.trim() || option.value)
+      )
+    };
+  } else if (kind === "checkbox" || kind === "radio") {
+    const desired = expectedCheckStateForField(kind, field, value);
+    if (desired.checked === null) {
+      throw new Error("The saved answer did not identify a checkable option.");
+    }
+    const nativeCheckable =
+      field.tag === "input" && /^(?:checkbox|radio)$/i.test(field.type || "");
+    const before = nativeCheckable
+      ? await locator.isChecked()
+      : (await locator.getAttribute("aria-checked")) === "true";
+    if (before !== desired.checked) {
+      if (nativeCheckable) {
+        if (desired.checked) await locator.check();
+        else if (kind === "checkbox") await locator.uncheck();
+      } else {
+        await locator.click({ trial: true });
+        await locator.click();
+      }
+    }
+    operationKind = "check";
+    expected = { type: "checked", checked: desired.checked };
+    actual = {
+      checked: nativeCheckable
+        ? await locator.isChecked()
+        : (await locator.getAttribute("aria-checked")) === "true"
+    };
+  } else if (kind === "combobox" || kind === "multiselect") {
+    const requested =
+      kind === "multiselect" ? parseMultiSelectValues(value) : [value];
+    const chosen: string[] = [];
+    for (const requestedValue of requested) {
+      const listbox = page
+        .locator(controlledListboxSelector(field.ariaControls))
+        .last();
+      // Multi-select widgets often remain open after a choice. Toggling the
+      // trigger for every requested value would close the popup before the
+      // second choice, so open it only when it is not already visible.
+      if (!(await listbox.isVisible().catch(() => false))) {
+        await locator.click({ trial: true });
+        await locator.click();
+      }
+      if (field.tag === "input" && kind === "combobox") {
+        await locator.fill(requestedValue);
+      }
+      await listbox.waitFor({ state: "visible", timeout: 5_000 });
+      const optionLocator = listbox.locator(
+        '[role="option"], option, [data-value]'
+      );
+      const optionDetails = await optionLocator.evaluateAll((options) =>
+        options.map((option) => ({
+          label: (option.textContent || "").trim(),
+          value: option.getAttribute("data-value") || undefined,
+          selected:
+            option.getAttribute("aria-selected") === "true" ||
+            (option as HTMLOptionElement).selected,
+          disabled:
+            option.getAttribute("aria-disabled") === "true" ||
+            (option as HTMLOptionElement).disabled
+        }))
+      );
+      const plan = planCustomOptionInteraction(requestedValue, optionDetails);
+      if (plan.shouldClick) {
+        await optionLocator.nth(plan.index).click({ trial: true });
+        await optionLocator.nth(plan.index).click();
+      }
+      chosen.push(plan.label);
+    }
+    operationKind = kind === "multiselect" ? "select_many" : "select_one";
+    expected = {
+      type: "selection",
+      values: chosen,
+      multiple: kind === "multiselect"
+    };
+    const selectedListbox = page
+      .locator(controlledListboxSelector(field.ariaControls))
+      .last();
+    const selectedAria = await selectedListbox
+      .locator('[role="option"][aria-selected="true"]')
+      .allTextContents()
+      .catch(() => [] as string[]);
+    const locatorValue = await locator.inputValue().catch(() => "");
+    const labelledValue =
+      locatorValue ||
+      (await locator.getAttribute("data-value").catch(() => null)) ||
+      (await locator.textContent().catch(() => null)) ||
+      "";
+    actual = {
+      selectedOptions:
+        kind === "multiselect"
+          ? selectedAria.map(clean).filter(Boolean)
+          : [clean(labelledValue)].filter(Boolean)
+    };
+  } else if (kind === "date") {
+    const controlType = field.type === "month" ? "month" : "date";
+    const normalized = normalizeDateValue(value, controlType);
+    if (!normalized?.controlValue || normalized.ambiguous) {
+      throw new Error("The date needs confirmation or more precision.");
+    }
+    await locator.fill(normalized.controlValue);
+    expected = { type: "value", value: normalized.controlValue };
+    actual = { value: await locator.inputValue() };
+  } else if (kind === "contenteditable") {
+    await locator.fill(value);
+    expected = { type: "value", value };
+    actual = { value: await locator.textContent() };
   } else {
     await locator.fill(value);
+    expected = { type: "value", value };
+    actual = { value: await locator.inputValue() };
   }
+
+  const verification = verifyControlState(adapterKind, expected, actual);
+  if (verification.status !== "verified") {
+    throw new Error(verification.message);
+  }
+  return {
+    operationId: `operation-${hashString(`${field.fieldId}:${operationKind}:${startedAt}`)}`,
+    kind: operationKind,
+    controlKind: kind,
+    fieldId: field.fieldId,
+    verified: true,
+    durationMs: Math.max(0, Date.now() - startedAt)
+  };
 }
 
-export function classifyAction(fields: FormFieldDescriptor[]) {
+export function classifyAction(
+  fields: FormFieldDescriptor[],
+  repeatAction?: AddRepeatableItemAction
+): ApplicationPageResult["nextAction"] {
+  if (repeatAction) {
+    const addControl = fields.find(
+      (field) =>
+        field.locatorHint === repeatAction.locatorHint &&
+        field.repeatKind === repeatAction.sectionKind &&
+        isActionControl(field)
+    );
+    return {
+      kind: "add_repeat",
+      label: addControl
+        ? fieldLabel(addControl)
+        : `Add ${repeatAction.sectionKind}`,
+      locatorHint: repeatAction.locatorHint,
+      repeatKind: repeatAction.sectionKind,
+      expectedCountBefore: repeatAction.expectedCountBefore,
+      expectedCount: repeatAction.postcondition.expectedCount,
+      operationKey: repeatAction.operationKey
+    };
+  }
   const buttons = fields.filter(
     (field) =>
-      (field.tag === "button" ||
-        (field.tag === "input" &&
-          /^(submit|button)$/i.test(field.type || ""))) &&
+      isActionControl(field) &&
       !/(?:accept|reject|allow|decline)\s+(?:all\s+)?cookies?|continue\s+without\s+accepting|only\s+necessary|cookie\s+(?:settings|preferences)|dismiss/i.test(
         fieldLabel(field)
       )
@@ -676,6 +1388,25 @@ export function classifyAction(fields: FormFieldDescriptor[]) {
     : { kind: "none" as const };
 }
 
+/**
+ * Scope a repeat mutation to the exact durable page observation that produced
+ * it. A workflow can encounter an "Add experience" control on more than one
+ * page; a count-only key would incorrectly treat those as the same external
+ * action. The scoped key is deterministic, value-free, and changes whenever
+ * the page structure or logical page changes.
+ */
+export function scopeRepeatableAction(
+  action: ApplicationPageResult["nextAction"],
+  pageIndex: number,
+  fingerprint: string
+): ApplicationPageResult["nextAction"] {
+  if (action.kind !== "add_repeat" || !action.operationKey) return action;
+  return {
+    ...action,
+    operationKey: `repeat-${hashString(`${pageIndex}:${fingerprint}:${action.operationKey}`)}`
+  };
+}
+
 export function sameApplicationAction(
   actual: ApplicationPageResult["nextAction"],
   expected: ApplicationPageResult["nextAction"]
@@ -683,7 +1414,11 @@ export function sameApplicationAction(
   return (
     actual.kind === expected.kind &&
     actual.locatorHint === expected.locatorHint &&
-    clean(actual.label).toLowerCase() === clean(expected.label).toLowerCase()
+    clean(actual.label).toLowerCase() === clean(expected.label).toLowerCase() &&
+    actual.repeatKind === expected.repeatKind &&
+    actual.expectedCountBefore === expected.expectedCountBefore &&
+    actual.expectedCount === expected.expectedCount &&
+    actual.operationKey === expected.operationKey
   );
 }
 
@@ -715,16 +1450,27 @@ export function assertExpectedBrowserAction(input: {
   }
 }
 
+export function structuralFingerprintFields(fields: FormFieldDescriptor[]) {
+  return fields.map((field) => [
+    field.tag,
+    field.role,
+    field.name,
+    field.id,
+    field.label,
+    field.type,
+    field.controlKind,
+    field.repeatKind,
+    field.repeatIndex,
+    field.repeatItemRef,
+    field.repeatSectionId
+  ]);
+}
+
 async function fingerprint(page: Page, fields: FormFieldDescriptor[]) {
   const source = JSON.stringify({
     url: page.url(),
     title: await page.title(),
-    fields: fields.map((field) => [
-      field.tag,
-      field.name,
-      field.label,
-      field.type
-    ])
+    fields: structuralFingerprintFields(fields)
   });
   const digest = await crypto.subtle.digest(
     "SHA-256",
@@ -887,6 +1633,7 @@ export async function processApplicationPage(
         fields: [],
         filled: 0,
         errors: [],
+        operations: [],
         nextAction: { kind: "none" },
         waitingFields,
         interruption: {
@@ -911,12 +1658,20 @@ export async function processApplicationPage(
       // must not trigger unbounded embedding traffic; retrieval failure safely
       // falls through to Human-in-the-Loop.
       const retrievalMappings = mappings
-        .filter(
-          (mapping) =>
+        .filter((mapping) => {
+          const descriptor = descriptors.find(
+            (field) => field.fieldId === mapping.fieldId
+          );
+          return (
             !answers[mapping.fieldId] &&
             (mapping.requiresUser ||
-              !profileValue(input.profile, mapping.canonicalKey))
-        )
+              !profileValueForDescriptor(
+                input.profile,
+                mapping.canonicalKey,
+                descriptor || {}
+              ))
+          );
+        })
         .slice(0, 10);
       const retrievedGroups = await Promise.all(
         retrievalMappings.map(async (mapping) => {
@@ -966,7 +1721,11 @@ export async function processApplicationPage(
         descriptor,
         mapping,
         answers[mapping.fieldId],
-        profileValue(input.profile, mapping.canonicalKey),
+        profileValueForDescriptor(
+          input.profile,
+          mapping.canonicalKey,
+          descriptor
+        ),
         // Historical answers follow the structured/exact profile and only
         // arrive after selectSavedAnswer's provenance/sensitivity checks.
         reusableAnswer?.value
@@ -976,8 +1735,16 @@ export async function processApplicationPage(
     // Bind state-changing clicks to the page as it was observed before this
     // invocation mutates any field values. Otherwise an approved page would
     // fingerprint differently merely because the same answers were re-filled.
-    const nextAction = classifyAction(descriptors);
+    const observedAction = classifyAction(
+      descriptors,
+      nextRepeatableAction(descriptors, input.profile)
+    );
     const observedFingerprint = await fingerprint(page, descriptors);
+    const nextAction = scopeRepeatableAction(
+      observedAction,
+      input.pageIndex,
+      observedFingerprint
+    );
     assertExpectedBrowserAction({
       advance: input.advance,
       submitApproved: input.submitApproved,
@@ -989,19 +1756,26 @@ export async function processApplicationPage(
 
     let filled = 0;
     const errors: string[] = [];
+    const operations: ApplicationOperation[] = [];
     const fillFailures = new Set<string>();
     for (const field of fields) {
       if (!shouldFillResolvedField(field)) continue;
+      const startedAt = Date.now();
       try {
-        await fillLocator(
-          env,
-          page,
-          field.descriptor,
-          field.value,
-          input.profile
+        operations.push(
+          await fillLocator(
+            env,
+            page,
+            field.descriptor,
+            field.value,
+            input.profile
+          )
         );
         filled += 1;
       } catch (error) {
+        operations.push(
+          failedControlOperation(field.descriptor, startedAt, error)
+        );
         if (field.descriptor.required) {
           fillFailures.add(field.descriptor.fieldId);
         }
@@ -1035,8 +1809,16 @@ export async function processApplicationPage(
       // navigate. Re-observe immediately before the state-changing click and
       // bind the action to the previously approved fingerprint once more.
       const clickDescriptors = await discoverFormFields(page);
-      actionAtClick = classifyAction(clickDescriptors);
+      const currentAction = classifyAction(
+        clickDescriptors,
+        nextRepeatableAction(clickDescriptors, input.profile)
+      );
       currentFingerprint = await fingerprint(page, clickDescriptors);
+      actionAtClick = scopeRepeatableAction(
+        currentAction,
+        input.pageIndex,
+        currentFingerprint
+      );
       assertExpectedBrowserAction({
         advance: input.advance,
         submitApproved: input.submitApproved,
@@ -1047,15 +1829,98 @@ export async function processApplicationPage(
       });
     }
 
-    if (
-      input.advance &&
-      waitingFields.length === 0 &&
-      actionAtClick.kind === "next" &&
-      actionAtClick.locatorHint
-    ) {
-      await page.locator(actionAtClick.locatorHint).first().click();
-      await page.waitForTimeout(750);
-      assertLockedOrigin(page.url(), target.expectedOrigin);
+    if (input.advance && waitingFields.length === 0) {
+      if (
+        actionAtClick.kind === "add_repeat" &&
+        actionAtClick.locatorHint &&
+        actionAtClick.repeatKind &&
+        actionAtClick.operationKey &&
+        Number.isInteger(actionAtClick.expectedCountBefore) &&
+        Number.isInteger(actionAtClick.expectedCount)
+      ) {
+        const startedAt = Date.now();
+        const beforeDescriptors = await discoverFormFields(page);
+        const beforeCount = countRepeatableItems(
+          beforeDescriptors,
+          actionAtClick.repeatKind
+        );
+        if (beforeCount !== actionAtClick.expectedCountBefore) {
+          throw new ApiError(
+            "APPLICATION_ERROR",
+            "The repeatable section changed before its Add action. It was not clicked.",
+            409
+          );
+        }
+        const addLocator = page.locator(actionAtClick.locatorHint).first();
+        await addLocator.click({ trial: true });
+        await addLocator.click();
+        // The click is deliberately never repeated. Poll only the structural
+        // postcondition so slow ATS rendering cannot create duplicate rows.
+        const deadline = Date.now() + 4_000;
+        let afterDescriptors = await discoverFormFields(page);
+        let afterCount = countRepeatableItems(
+          afterDescriptors,
+          actionAtClick.repeatKind
+        );
+        while (
+          afterCount === actionAtClick.expectedCountBefore &&
+          Date.now() < deadline
+        ) {
+          await page.waitForTimeout(125);
+          assertLockedOrigin(page.url(), target.expectedOrigin);
+          afterDescriptors = await discoverFormFields(page);
+          afterCount = countRepeatableItems(
+            afterDescriptors,
+            actionAtClick.repeatKind
+          );
+        }
+        assertLockedOrigin(page.url(), target.expectedOrigin);
+        if (afterCount !== actionAtClick.expectedCount) {
+          throw new ApiError(
+            "APPLICATION_ERROR",
+            "The Add section click did not produce its expected item-count change.",
+            409
+          );
+        }
+        operations.push({
+          operationId: `operation-${hashString(`${actionAtClick.operationKey}:add`)}`,
+          kind: "add_repeat",
+          controlKind: "button",
+          verified: true,
+          durationMs: Math.max(0, Date.now() - startedAt)
+        });
+        currentFingerprint = await fingerprint(page, afterDescriptors);
+      } else if (actionAtClick.kind === "next" && actionAtClick.locatorHint) {
+        const startedAt = Date.now();
+        const previousUrl = page.url();
+        const beforeDescriptors = await discoverFormFields(page);
+        const beforeFingerprint = await fingerprint(page, beforeDescriptors);
+        const nextLocator = page.locator(actionAtClick.locatorHint).first();
+        await nextLocator.click({ trial: true });
+        await nextLocator.click();
+        await page.waitForTimeout(750);
+        assertLockedOrigin(page.url(), target.expectedOrigin);
+        const afterDescriptors = await discoverFormFields(page);
+        const afterFingerprint = await fingerprint(page, afterDescriptors);
+        if (
+          normalizedPageUrl(previousUrl) === normalizedPageUrl(page.url()) &&
+          beforeFingerprint === afterFingerprint
+        ) {
+          throw new ApiError(
+            "APPLICATION_ERROR",
+            "The Next action did not produce a verifiable page-state change.",
+            409
+          );
+        }
+        operations.push({
+          operationId: `operation-${hashString(`${beforeFingerprint}:next`)}`,
+          kind: "next",
+          controlKind: "button",
+          verified: true,
+          durationMs: Math.max(0, Date.now() - startedAt)
+        });
+        currentFingerprint = afterFingerprint;
+      }
     }
 
     let submission: ReturnType<typeof detectSubmissionOutcome> | undefined;
@@ -1067,6 +1932,8 @@ export async function processApplicationPage(
     ) {
       const previousUrl = page.url();
       const submitLocator = page.locator(actionAtClick.locatorHint).first();
+      const startedAt = Date.now();
+      await submitLocator.click({ trial: true });
       await submitLocator.click();
       await page.waitForTimeout(1000);
       assertLockedOrigin(page.url(), target.expectedOrigin);
@@ -1083,6 +1950,19 @@ export async function processApplicationPage(
         previousUrl,
         submitActionStillVisible
       });
+      operations.push({
+        operationId: `operation-${hashString(`${currentFingerprint}:submit`)}`,
+        kind: "submit",
+        controlKind: "button",
+        verified: submission.submissionOutcome === "confirmed",
+        durationMs: Math.max(0, Date.now() - startedAt),
+        failureCode:
+          submission.submissionOutcome === "confirmed"
+            ? undefined
+            : submission.submissionOutcome === "rejected"
+              ? "SUBMISSION_REJECTED"
+              : "SUBMISSION_UNCONFIRMED"
+      });
     }
 
     return {
@@ -1095,6 +1975,7 @@ export async function processApplicationPage(
       fields,
       filled,
       errors,
+      operations,
       nextAction: actionAtClick,
       waitingFields,
       interruption,
@@ -1122,5 +2003,5 @@ export async function processApplicationPage(
 // Unit-testable invariant for shadow mode. Browser steps may navigate through
 // Next/Continue pages, but final submission is never clicked in this module.
 export function canShadowClick(action: ApplicationPageResult["nextAction"]) {
-  return action.kind === "next";
+  return action.kind === "next" || action.kind === "add_repeat";
 }

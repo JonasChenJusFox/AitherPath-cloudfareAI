@@ -19,7 +19,16 @@ describe("resume upload payloads", () => {
       skills: [{ name: "TypeScript", level: null, evidence: "Projects" }],
       projects: [],
       education: [],
-      experience: []
+      experience: [
+        {
+          company: "AitherPath",
+          title: "Backend Engineer",
+          description: "Built APIs",
+          technologies: ["TypeScript"],
+          startDate: "2024-01",
+          endDate: "2026-06"
+        }
+      ]
     };
     const fetchMock = vi.fn().mockResolvedValue(
       new Response(
@@ -63,8 +72,13 @@ describe("resume upload payloads", () => {
       );
       expect(requestBody.input[1].content[0].detail).toBe("low");
       expect(requestBody.text.format.type).toBe("json_schema");
+      expect(
+        requestBody.text.format.schema.properties.experience.items.required
+      ).toEqual(expect.arrayContaining(["startDate", "endDate"]));
       expect(profile.name).toBe("Jonas Chen");
       expect(profile.skills[0]?.name).toBe("TypeScript");
+      expect(profile.experience[0]?.startDate).toBe("2024-01");
+      expect(profile.experience[0]?.endDate).toBe("2026-06");
     } finally {
       vi.unstubAllGlobals();
     }

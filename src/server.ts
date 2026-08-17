@@ -156,6 +156,7 @@ const APPLICATION_PROFILE_MEMORY_KEYS: Partial<
   "education.endDate": "profile:education:end_date",
   "work.currentCompany": "profile:work:current_company",
   "work.currentTitle": "profile:work:current_title",
+  "work.availableDate": "profile:work:available_date",
   "work.authorization": "profile:work:authorization",
   "work.requiresSponsorship": "profile:work:requires_sponsorship",
   "work.salary": "profile:work:salary",
@@ -217,6 +218,7 @@ const AUTOMATIC_EXACT_PROFILE_KEYS = new Set([
   "profile:work:remote_preference",
   "profile:work:current_company",
   "profile:work:current_title",
+  "profile:work:available_date",
   "profile:demographics:gender",
   "profile:demographics:race_ethnicity",
   "profile:demographics:disability_status",
@@ -411,6 +413,7 @@ export class ChatAgent extends AIChatAgent<Env> {
         shadow_mode INTEGER NOT NULL,
         message TEXT,
         approval_token TEXT,
+        approval_interrupt_id TEXT,
         approval_used INTEGER NOT NULL DEFAULT 0,
         job_id TEXT,
         evaluation_id TEXT,
@@ -525,6 +528,10 @@ export class ChatAgent extends AIChatAgent<Env> {
     }
     if (!runColumns.has("approval_token")) {
       this.sql`ALTER TABLE application_runs ADD COLUMN approval_token TEXT`;
+    }
+    if (!runColumns.has("approval_interrupt_id")) {
+      this
+        .sql`ALTER TABLE application_runs ADD COLUMN approval_interrupt_id TEXT`;
     }
     if (!runColumns.has("approval_used")) {
       this
@@ -689,7 +696,15 @@ export class ChatAgent extends AIChatAgent<Env> {
       run.status === "waiting_for_approval"
         ? this.sql<{ approval_token: string | null }>`
             SELECT approval_token FROM application_runs
-            WHERE run_id = ${runId} LIMIT 1
+            WHERE run_id = ${runId}
+              AND approval_used = ${0}
+              AND approval_interrupt_id = (
+                SELECT id FROM application_events
+                WHERE run_id = ${runId}
+                  AND event_type = ${"interrupt:final_approval"}
+                ORDER BY created_at DESC, rowid DESC LIMIT 1
+              )
+            LIMIT 1
           `[0]?.approval_token || undefined
         : undefined;
     const interruptRow = this.sql<{
@@ -747,14 +762,38 @@ export class ChatAgent extends AIChatAgent<Env> {
     result: ApplicationPageResult & { browserSessionId?: string }
   ) {
     const { browserSessionId: _browserSessionId, ...publicResult } = result;
+    const operations = (result.operations ?? []).map((operation) => ({
+      operationId: operation.operationId,
+      kind: operation.kind,
+      controlKind: operation.controlKind,
+      fieldId: operation.fieldId,
+      verified: operation.verified,
+      durationMs: operation.durationMs,
+      failureCode: operation.failureCode
+    }));
     return {
       ...publicResult,
       url: this.safeApplicationUrl(result.url),
       fields: result.fields.map((field) => {
-        const { currentValue: _currentValue, ...descriptor } = field.descriptor;
+        const {
+          currentValue: _currentValue,
+          selectedValues: _selectedValues,
+          checked: _checked,
+          optionDetails,
+          ...descriptor
+        } = field.descriptor;
         const { value: _value, ...safeField } = field;
-        return { ...safeField, descriptor };
+        return {
+          ...safeField,
+          descriptor: {
+            ...descriptor,
+            optionDetails: optionDetails?.map(
+              ({ selected: _selected, ...option }) => option
+            )
+          }
+        };
       }),
+      operations,
       errors: result.errors.map(() => "A form field could not be processed.")
     } as ApplicationPageResult;
   }
@@ -826,7 +865,9 @@ export class ChatAgent extends AIChatAgent<Env> {
       return {
         pageIndex,
         phase:
-          payload.phase === "observe_and_fill" || payload.phase === "next_click"
+          payload.phase === "observe_and_fill" ||
+          payload.phase === "next_click" ||
+          payload.phase === "add_repeat"
             ? payload.phase
             : undefined,
         mayHaveActed: payload.mayHaveActed === true
@@ -1723,43 +1764,60 @@ export class ChatAgent extends AIChatAgent<Env> {
       input.interruptId,
       "waiting_for_approval"
     );
-    const approval = this.sql<{
-      approval_token: string;
-      approval_used: number;
-    }>`
-      SELECT approval_token, approval_used FROM application_runs
-      WHERE run_id = ${runId} LIMIT 1
-    `[0];
-    if (
-      !approval?.approval_token ||
-      approval.approval_used ||
-      input.approvalToken !== approval.approval_token
-    ) {
+    const approvalToken = input.approvalToken?.trim();
+    if (!approvalToken) {
       throw new ApiError(
         "VALIDATION_ERROR",
         "The submission approval token is invalid or already used.",
         409
       );
     }
-    this.sql`
-      UPDATE application_runs SET approval_used = ${1}, updated_at = ${Date.now()}
-      WHERE run_id = ${runId} AND approval_used = ${0}
+    // Atomically consume the capability before attempting delivery. A second
+    // request for the same checkpoint cannot pass this UPDATE, even if the
+    // first request is still waiting for a Workflow event acknowledgement.
+    const claimed = this.sql<{ run_id: string }>`
+      UPDATE application_runs
+      SET approval_used = ${1}, updated_at = ${Date.now()}
+      WHERE run_id = ${runId}
+        AND status = ${"waiting_for_approval"}
+        AND approval_used = ${0}
+        AND approval_token = ${approvalToken}
+        AND approval_interrupt_id = ${current.interruptId}
+        AND approval_interrupt_id = (
+          SELECT id FROM application_events
+          WHERE run_id = ${runId} AND event_type LIKE ${"interrupt:%"}
+          ORDER BY created_at DESC, rowid DESC LIMIT 1
+        )
+      RETURNING run_id
     `;
+    if (!claimed[0]) {
+      throw new ApiError(
+        "VALIDATION_ERROR",
+        "The submission approval token is invalid or already used.",
+        409
+      );
+    }
     try {
       await this.sendWorkflowEvent("FORM_FILL_WORKFLOW", workflowId, {
         type: `application-approval-${runId}-${current.interruptId}`,
         payload: {
           approved: Boolean(input.approved),
-          approvalToken: input.approvalToken,
+          approvalToken,
           interruptId: current.interruptId
         }
       });
-    } catch (error) {
-      this.sql`
-        UPDATE application_runs SET approval_used = ${0}, updated_at = ${Date.now()}
-        WHERE run_id = ${runId}
-      `;
-      throw error;
+    } catch {
+      // Event delivery is an exactly-once safety boundary. The Workflow may
+      // have received the approval even when its acknowledgement was lost, so
+      // never restore this token to an unused state or allow Submit to replay.
+      this.recordApplicationEvent(runId, "user:approval-delivery-ambiguous", {
+        interruptId: current.interruptId
+      });
+      throw new ApiError(
+        "APPLICATION_ERROR",
+        "Approval delivery could not be confirmed. Refresh the application status before taking any further action.",
+        409
+      );
     }
     this.recordApplicationEvent(runId, "user:approval", {
       interruptId: current.interruptId,
@@ -2571,7 +2629,7 @@ Use only these key formats:
 - profile:name, profile:email, profile:location, profile:timezone
 - profile:preference:<short_name>, profile:goal:<short_name>
 - profile:education:school|degree|field|start_date|end_date
-- profile:work:authorization|requires_sponsorship|salary|remote_preference|current_company|current_title
+- profile:work:authorization|requires_sponsorship|salary|remote_preference|current_company|current_title|available_date
 - profile:demographics:gender|race_ethnicity|disability_status|veteran_status
 Demographic and disability values may be saved only when the user clearly and directly states their own answer. Never infer them from a name, resume, location, writing, or another fact. Do not create a diagnosis or broaden the user's wording.
 Normalize an explicitly stated time zone to an IANA identifier when possible. Do not save passwords, API keys, tokens, financial-account data, government IDs, medical records, or other secrets.
@@ -3255,6 +3313,7 @@ If there is no durable profile fact, return an empty memories array.`,
     advance?: boolean;
     submitApproved?: boolean;
     approvalToken?: string;
+    approvalInterruptId?: string;
     expectedUrl?: string;
     expectedOrigin?: string;
     expectedFingerprint?: string;
@@ -3264,29 +3323,79 @@ If there is no durable profile fact, return an empty memories array.`,
     const isDemo =
       applicationRun?.jobUrl ===
       "https://workinghelper.com/demo/application-form";
-    const resume = isDemo
+    const resume: ResumeProfile | null = isDemo
       ? {
           name: "AitherPath Demo Applicant",
           email: "demo@example.com",
-          skills: [{ name: "TypeScript" }],
+          location: "New York, NY",
+          skills: [
+            { name: "TypeScript" },
+            { name: "Cloudflare Workers" },
+            { name: "Java" }
+          ],
           projects: [],
-          education: [],
-          experience: []
+          education: [
+            {
+              school: "AitherPath University",
+              degree: "Master of Science",
+              field: "Computer Science",
+              startDate: "2023-09-01",
+              endDate: "2025-05-20"
+            },
+            {
+              school: "Example State University",
+              degree: "Bachelor of Science",
+              field: "Software Engineering",
+              startDate: "2019-09-01",
+              endDate: "2023-05-20"
+            }
+          ],
+          experience: [
+            {
+              company: "AitherPath",
+              title: "Backend Engineer",
+              description: "Built reliable TypeScript APIs on Cloudflare.",
+              technologies: ["TypeScript", "Cloudflare Workers"],
+              startDate: "2025-06-01",
+              endDate: "2026-08-01"
+            },
+            {
+              company: "Example Systems",
+              title: "Software Engineering Intern",
+              description: "Developed Java services and automated tests.",
+              technologies: ["Java", "SQL"],
+              startDate: "2024-06-01",
+              endDate: "2024-08-31"
+            }
+          ]
         }
       : this.getResumeProfileLocal();
     if (!resume) throw new Error("The resume profile is unavailable.");
     if (input.submitApproved) {
       const run = this.sql<{
         approval_token: string | null;
+        approval_interrupt_id: string | null;
         approval_used: number;
       }>`
-        SELECT approval_token, approval_used FROM application_runs
+        SELECT approval_token, approval_interrupt_id, approval_used
+        FROM application_runs
         WHERE run_id = ${input.runId}
           AND status = ${"waiting_for_approval"}
           AND approval_token = ${input.approvalToken || ""}
+          AND approval_interrupt_id = ${input.approvalInterruptId || ""}
+          AND approval_interrupt_id = (
+            SELECT id FROM application_events
+            WHERE run_id = ${input.runId}
+              AND event_type LIKE ${"interrupt:%"}
+            ORDER BY created_at DESC, rowid DESC LIMIT 1
+          )
         LIMIT 1
       `[0];
-      if (!run?.approval_token || !run.approval_used) {
+      if (
+        !run?.approval_token ||
+        !run.approval_interrupt_id ||
+        !run.approval_used
+      ) {
         throw new Error("Final submission has not been explicitly approved.");
       }
     }
@@ -3309,9 +3418,16 @@ If there is no durable profile fact, return an empty memories array.`,
     }>();
     const profile = buildApplicantProfile(
       resume,
-      memoryPayload.data?.memories || [],
+      isDemo ? [] : memoryPayload.data?.memories || [],
       isDemo ? undefined : this.getResumeFileLocal()
     );
+    if (isDemo) {
+      profile.work.authorization = "Yes";
+      profile.work.requiresSponsorship = "No";
+      profile.work.remotePreference = "Remote";
+      profile.work.availableDate = "2026-09-01";
+      profile.preferences.favoriteProgrammingLanguage = "TypeScript";
+    }
     return processApplicationPage(this.env, { ...input, profile });
   }
 
@@ -3336,6 +3452,7 @@ If there is no durable profile fact, return an empty memories array.`,
   ) {
     this.ensureWeek3Tables();
     const persistedResult = this.redactApplicationPage(result);
+    const operations = persistedResult.operations ?? [];
     this.sql`
       INSERT OR REPLACE INTO application_pages (
         run_id, page_index, url, title, fingerprint, result_json, updated_at
@@ -3355,7 +3472,19 @@ If there is no durable profile fact, return an empty memories array.`,
       pageIndex: result.pageIndex,
       fingerprint: result.fingerprint,
       nextAction: result.nextAction.kind,
-      waitingFieldIds: result.waitingFields.map((field) => field.fieldId)
+      waitingFieldIds: result.waitingFields.map((field) => field.fieldId),
+      operationCount: operations.length,
+      verifiedOperations: operations.filter((operation) => operation.verified)
+        .length,
+      failedOperations: operations.filter((operation) => !operation.verified)
+        .length,
+      operations: operations.map((operation) => ({
+        kind: operation.kind,
+        controlKind: operation.controlKind,
+        verified: operation.verified,
+        failureCode: operation.failureCode,
+        durationMs: operation.durationMs
+      }))
     });
   }
 
@@ -3499,20 +3628,62 @@ If there is no durable profile fact, return an empty memories array.`,
     });
   }
 
-  async workflowSetApplicationApproval(runId: string, approvalToken: string) {
+  async workflowSetApplicationApproval(
+    runId: string,
+    approvalToken: string,
+    interruptId: string
+  ) {
     this.ensureWeek3Tables();
     const run = this.applicationRow(runId);
+    const current = this.latestApplicationInterrupt(runId);
     if (
       !run ||
-      ["submitted", "cancelled", "failed", "blocked"].includes(run.status)
+      run.status !== "waiting_for_approval" ||
+      !approvalToken.trim() ||
+      !interruptId.trim() ||
+      current?.kind !== "final_approval" ||
+      current.interruptId !== interruptId
     ) {
       throw new Error("The application is not eligible for final approval.");
     }
-    this.sql`
+    // Bind the one-time capability to the latest durable checkpoint. Replaying
+    // this RPC with the same token is idempotent, while a different token for
+    // the same checkpoint or any stale checkpoint fails closed.
+    const prepared = this.sql<{ run_id: string }>`
       UPDATE application_runs
-      SET approval_token = ${approvalToken}, approval_used = ${0}, updated_at = ${Date.now()}
+      SET approval_token = ${approvalToken},
+          approval_interrupt_id = ${interruptId},
+          approval_used = ${0},
+          updated_at = ${Date.now()}
       WHERE run_id = ${runId}
+        AND status = ${"waiting_for_approval"}
+        AND EXISTS (
+          SELECT 1 FROM application_events
+          WHERE id = ${interruptId}
+            AND run_id = ${runId}
+            AND event_type = ${"interrupt:final_approval"}
+        )
+        AND ${interruptId} = (
+          SELECT id FROM application_events
+          WHERE run_id = ${runId} AND event_type LIKE ${"interrupt:%"}
+          ORDER BY created_at DESC, rowid DESC LIMIT 1
+        )
+        AND (
+          approval_interrupt_id IS NULL
+          OR approval_interrupt_id <> ${interruptId}
+          OR (
+            approval_interrupt_id = ${interruptId}
+            AND approval_used = ${0}
+            AND (approval_token IS NULL OR approval_token = ${approvalToken})
+          )
+        )
+      RETURNING run_id
     `;
+    if (!prepared[0]) {
+      throw new Error(
+        "The final approval capability is stale or has already been consumed."
+      );
+    }
   }
 
   async onWorkflowProgress(
@@ -3549,7 +3720,7 @@ If there is no durable profile fact, return an empty memories array.`,
   async onWorkflowError(
     workflowName: string,
     instanceId: string,
-    error: unknown
+    _error: unknown
   ) {
     this.sql`DELETE FROM active_workflows WHERE workflow_id = ${instanceId}`;
     if (workflowName === "FORM_FILL_WORKFLOW") {
@@ -3593,7 +3764,10 @@ If there is no durable profile fact, return an empty memories array.`,
         type: "workflow-error",
         workflowName,
         instanceId,
-        error
+        error: {
+          code: "WORKFLOW_EXECUTION_FAILED",
+          message: "The workflow stopped unexpectedly."
+        }
       })
     );
   }
