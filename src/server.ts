@@ -12,6 +12,7 @@ import {
   isProtectedAccountChatName,
   isProtectedDefaultAgentRoute
 } from "./chat/accountChatIdentity";
+import { sanitizeLegacyChatMessages } from "./chat/legacyChatMigration";
 import {
   getGoogleIdentity,
   getGoogleOAuthConfig,
@@ -306,6 +307,63 @@ export class ChatAgent extends AIChatAgent<Env> {
   private gmailCookieHeader = "";
   private memoryOwnerName = "";
   private week3TablesReady = false;
+
+  /**
+   * Worker-internal Durable Object RPC used by the one-time signed migration
+   * flow. It is intentionally not decorated as an Agent client-callable RPC.
+   */
+  async exportLegacyChatMessages(): Promise<{
+    transcript: string;
+    byteLength: number;
+    messageCount: number;
+  }> {
+    const stable = await this.waitUntilStable({ timeout: 10_000 });
+    if (!stable) {
+      throw new Error("The legacy chat is busy and cannot be migrated yet.");
+    }
+    const transcript = sanitizeLegacyChatMessages(this.messages);
+    return {
+      transcript: JSON.stringify(transcript.messages),
+      byteLength: transcript.byteLength,
+      messageCount: transcript.messages.length
+    };
+  }
+
+  /**
+   * Copies a transcript only into an empty account-owned Agent. Existing
+   * server chat history is authoritative and can never be overwritten by a
+   * browser-local migration retry.
+   */
+  async importLegacyChatMessages(transcriptJson: string): Promise<{
+    status: "imported" | "skipped_nonempty" | "empty_source";
+    messageCount: number;
+  }> {
+    let candidate: unknown;
+    try {
+      candidate = JSON.parse(transcriptJson);
+    } catch {
+      throw new Error("The legacy chat transcript is invalid.");
+    }
+    const transcript = sanitizeLegacyChatMessages(candidate);
+    const stable = await this.waitUntilStable({ timeout: 10_000 });
+    if (!stable) {
+      throw new Error("The account chat is busy and cannot be migrated yet.");
+    }
+    if (this.messages.length > 0) {
+      return {
+        status: "skipped_nonempty",
+        messageCount: this.messages.length
+      };
+    }
+    if (transcript.messages.length === 0) {
+      return { status: "empty_source", messageCount: 0 };
+    }
+    await this.persistMessages(transcript.messages);
+    return {
+      status: "imported",
+      messageCount: transcript.messages.length
+    };
+  }
 
   private ensureWeek3Tables() {
     if (this.week3TablesReady) return;

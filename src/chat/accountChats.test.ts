@@ -56,6 +56,18 @@ describe("account chat route protection", () => {
     expect(
       isProtectedDefaultAgentRoute("/agents/chat-agent/local_user%3Achat_id")
     ).toBe(false);
+    expect(
+      isProtectedDefaultAgentRoute(
+        "/agents/chat-agent/account-chat%3Aowner%3Achat_id%2Fmessages"
+      )
+    ).toBe(true);
+    expect(
+      isProtectedDefaultAgentRoute("/agents/chatdirectory/known-owner")
+    ).toBe(true);
+    expect(isProtectedDefaultAgentRoute("/api/account-chat")).toBe(false);
+    expect(isProtectedDefaultAgentRoute("/agents/chat-agent/%E0%A4%A")).toBe(
+      true
+    );
   });
 
   it("allows same-origin browser routing and rejects cross-origin routing", () => {
@@ -73,5 +85,24 @@ describe("account chat route protection", () => {
         })
       )
     ).toBe(false);
+    expect(
+      isSameOriginAccountChatRequest(
+        new Request("https://workinghelper.com/api/account-chat", {
+          headers: { Origin: "http://workinghelper.com" }
+        })
+      )
+    ).toBe(false);
+    expect(
+      isSameOriginAccountChatRequest(
+        new Request("https://workinghelper.com/api/account-chat", {
+          headers: { Origin: "https://workinghelper.com:8443" }
+        })
+      )
+    ).toBe(false);
+    expect(
+      isSameOriginAccountChatRequest(
+        new Request("https://workinghelper.com/api/account-chat")
+      )
+    ).toBe(true);
   });
 });

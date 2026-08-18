@@ -62,18 +62,36 @@ User
 → final streamed response
 ```
 
-Chat sessions are separated in the browser, while durable profile memory is scoped by a server-resolved identity:
+Authenticated chats and durable profile memory are both scoped by the
+server-verified Google OAuth subject. Anonymous use remains local to one
+browser profile:
 
 ```text
 Google OAuth subject (server-side)
+→ Durable Object chat directory and per-chat ChatAgent
+→ Chat history shared across browsers and devices signed into that account
 → Vectorize namespace: google:<subject>
-→ Durable profile memory shared across that user's chats and devices
+→ Durable profile memory/RAG shared across that user's chats and devices
 
 Anonymous browser session
-→ Temporary anonymous namespace
+→ local_user identifier and local chat directory
+→ No cross-browser or cross-device chat synchronization
 ```
 
-The left sidebar stores up to 30 local chat reviews. Local storage contains only chat review metadata and interface preferences; it is not trusted as the user's identity or memory owner.
+For a logged-in account, the left-sidebar directory and message history are
+loaded from server-side Durable Objects using the verified Google subject;
+the browser never chooses the account owner. Anonymous chat review metadata is
+stored in local storage and is not trusted as an authenticated identity or
+memory owner.
+
+Chats created by an older release under a browser-local `local_user` identity
+are not automatically visible on another browser. They must be imported once
+from the original browser that still holds the legacy chat directory. The
+migration is account-authenticated, bounded, sanitized, signed, short-lived,
+and idempotent. After a successful import, the migrated chats use the same
+Google-subject partition as newly created account chats. Clearing the original
+browser storage before this one-time migration removes the only client-side
+directory that identifies those legacy chats.
 
 The important part is that job search is no longer only a normal HTTP endpoint. It is now an Agent tool. A user can ask naturally:
 
@@ -573,6 +591,8 @@ npm run check
 ## Security Notes and Current Limitations
 
 - OpenAI and Google credentials remain server-side. Tool results never contain API keys, OAuth tokens, cookies, or raw provider error bodies.
+- Logged-in chat directories, chat messages, resume data, and personal-memory RAG are partitioned by the server-verified Google OAuth subject. Anonymous chats remain local to the browser and do not follow the user to another browser or device.
+- A legacy browser-local chat can be claimed only through the one-time migration flow in the original browser that still has its legacy directory. Migration payloads are bounded and sanitized, and their signed claim expires; a client-supplied `local_user` value alone is never treated as proof of account ownership.
 - OpenAI Responses storage is disabled by provider options.
 - Reasoning output is not sent to the browser.
 - Original resume PDFs are private R2 objects and are used only for the authenticated user's application workflow. They are never exposed through a public bucket URL.

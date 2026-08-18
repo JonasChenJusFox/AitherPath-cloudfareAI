@@ -19,6 +19,20 @@ import {
   isValidAccountChatId,
   normalizeAccountChatTitle
 } from "./accountChatIdentity";
+import {
+  clearLegacyChatMigrationCookie,
+  createLegacyChatMigrationCookie,
+  createLegacyChatMigrationTicket,
+  deriveLegacyMigrationKey,
+  digestLegacyChatManifest,
+  getLegacyChatMigrationTicket,
+  isStrictSameOriginRequest,
+  LEGACY_CHAT_MIGRATION_MAX_TOTAL_BYTES,
+  parseLegacyChatManifestRequest,
+  verifyLegacyChatMigrationTicket,
+  type LegacyChatManifest,
+  type LegacyChatReview
+} from "./legacyChatMigration";
 
 const INTERNAL_DIRECTORY_HEADER = "account-chat-directory";
 
@@ -27,6 +41,28 @@ type ChatReviewRow = {
   title: string;
   created_at: number;
   updated_at: number;
+};
+
+type LegacyMigrationReceiptRow = {
+  result_json: string;
+};
+
+type LegacyChatMigrationStatus =
+  | "imported"
+  | "skipped_nonempty"
+  | "empty_source";
+
+type LegacyChatMigrationResult = {
+  legacyUserId: string;
+  imported: number;
+  skipped: number;
+  empty: number;
+  chats: Array<{
+    chatId: string;
+    status: LegacyChatMigrationStatus;
+    messageCount: number;
+  }>;
+  completedAt: number;
 };
 
 export type AccountChatReview = {
@@ -66,6 +102,77 @@ export class ChatDirectory extends DurableObject<Env> {
       CREATE INDEX IF NOT EXISTS chat_reviews_updated_at
       ON chat_reviews(updated_at DESC)
     `);
+    this.ctx.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS legacy_chat_migrations (
+        migration_key TEXT PRIMARY KEY,
+        legacy_user_id TEXT NOT NULL,
+        manifest_digest TEXT NOT NULL,
+        result_json TEXT NOT NULL,
+        completed_at INTEGER NOT NULL
+      )
+    `);
+  }
+
+  /** Worker-internal Durable Object RPC; never exposed through an HTTP route. */
+  getLegacyMigrationResult(migrationKey: string) {
+    const row = this.ctx.storage.sql
+      .exec<LegacyMigrationReceiptRow>(
+        `SELECT result_json FROM legacy_chat_migrations WHERE migration_key = ? LIMIT 1`,
+        migrationKey
+      )
+      .toArray()[0];
+    if (!row) return null;
+    try {
+      return JSON.parse(row.result_json) as LegacyChatMigrationResult;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Imports only missing directory entries. Existing account chat metadata is
+   * authoritative and is never overwritten by browser-local legacy data.
+   */
+  importLegacyReviews(reviews: LegacyChatReview[]) {
+    for (const review of reviews) {
+      this.ctx.storage.sql.exec(
+        `
+          INSERT OR IGNORE INTO chat_reviews (id, title, created_at, updated_at)
+          VALUES (?, ?, ?, ?)
+        `,
+        review.id,
+        review.title,
+        review.createdAt,
+        review.updatedAt
+      );
+    }
+    return this.listReviews();
+  }
+
+  /** Records an immutable receipt so OAuth reloads and retries are idempotent. */
+  recordLegacyMigrationResult(
+    migrationKey: string,
+    legacyUserId: string,
+    manifestDigest: string,
+    result: LegacyChatMigrationResult
+  ) {
+    this.ctx.storage.sql.exec(
+      `
+        INSERT OR IGNORE INTO legacy_chat_migrations (
+          migration_key,
+          legacy_user_id,
+          manifest_digest,
+          result_json,
+          completed_at
+        ) VALUES (?, ?, ?, ?, ?)
+      `,
+      migrationKey,
+      legacyUserId,
+      manifestDigest,
+      JSON.stringify(result),
+      result.completedAt
+    );
+    return this.getLegacyMigrationResult(migrationKey) || result;
   }
 
   private listReviews() {
@@ -253,6 +360,162 @@ function accountChatAgent(env: Env, ownerKey: string, chatId: string) {
   return env.ChatAgent.get(env.ChatAgent.idFromName(name));
 }
 
+function legacyChatAgent(env: Env, legacyUserId: string, chatId: string) {
+  const name = `${legacyUserId}:${chatId}`;
+  return env.ChatAgent.get(env.ChatAgent.idFromName(name));
+}
+
+async function prepareLegacyChatMigration(request: Request, env: Env) {
+  if (request.method !== "POST") {
+    throw new ApiError("VALIDATION_ERROR", "Method not allowed.", 405);
+  }
+  if (!isStrictSameOriginRequest(request)) {
+    throw new ApiError(
+      "AUTHENTICATION_REQUIRED",
+      "Cross-origin chat migration requests are not allowed.",
+      403
+    );
+  }
+  const manifest = await parseLegacyChatManifestRequest(request);
+  const authorization = await createLegacyChatMigrationTicket(
+    manifest,
+    env.GOOGLE_CLIENT_SECRET
+  );
+  const response = successJson({
+    prepared: true,
+    expiresAt: authorization.expiresAt
+  });
+  response.headers.append(
+    "Set-Cookie",
+    createLegacyChatMigrationCookie(authorization.ticket)
+  );
+  return response;
+}
+
+async function migrateLegacyChatMessages(
+  env: Env,
+  account: AuthenticatedAccount,
+  manifest: LegacyChatManifest
+) {
+  const exported: Array<{
+    review: LegacyChatReview;
+    transcript: string;
+    byteLength: number;
+    messageCount: number;
+  }> = [];
+  let totalBytes = 0;
+
+  // Read and validate every source before writing any target. This prevents a
+  // late oversized transcript from leaving a needlessly partial migration.
+  for (const review of manifest.reviews) {
+    const transcript = await legacyChatAgent(
+      env,
+      manifest.legacyUserId,
+      review.id
+    ).exportLegacyChatMessages();
+    totalBytes += transcript.byteLength;
+    if (totalBytes > LEGACY_CHAT_MIGRATION_MAX_TOTAL_BYTES) {
+      throw new ApiError(
+        "VALIDATION_ERROR",
+        "The combined legacy chat history is too large to migrate at once.",
+        413
+      );
+    }
+    exported.push({ review, ...transcript });
+  }
+
+  const chats: LegacyChatMigrationResult["chats"] = [];
+  for (const transcript of exported) {
+    const imported = await accountChatAgent(
+      env,
+      account.ownerKey,
+      transcript.review.id
+    ).importLegacyChatMessages(transcript.transcript);
+    chats.push({
+      chatId: transcript.review.id,
+      status: imported.status,
+      messageCount: imported.messageCount
+    });
+  }
+
+  const directoryChatIds = new Set(
+    chats
+      .filter((chat) => chat.status !== "empty_source")
+      .map((chat) => chat.chatId)
+  );
+  await directoryStub(env, account.ownerKey).importLegacyReviews(
+    manifest.reviews.filter((review) => directoryChatIds.has(review.id))
+  );
+  return chats;
+}
+
+async function importLegacyChats(
+  request: Request,
+  env: Env,
+  account: AuthenticatedAccount
+) {
+  if (request.method !== "POST") {
+    throw new ApiError("VALIDATION_ERROR", "Method not allowed.", 405);
+  }
+  if (!isStrictSameOriginRequest(request)) {
+    throw new ApiError(
+      "AUTHENTICATION_REQUIRED",
+      "Cross-origin chat migration requests are not allowed.",
+      403
+    );
+  }
+
+  const ticket = getLegacyChatMigrationTicket(request);
+  if (!ticket) {
+    // Normal signed-in page reloads call the sync endpoint too. With no signed
+    // ticket there is deliberately nothing to import, but this is not an error.
+    return appendCookies(
+      successJson({ migration: { status: "skipped", reason: "no_ticket" } }),
+      account.session.cookies
+    );
+  }
+
+  const manifest = await parseLegacyChatManifestRequest(request);
+  const claims = await verifyLegacyChatMigrationTicket(
+    ticket,
+    manifest,
+    env.GOOGLE_CLIENT_SECRET
+  );
+  const migrationKey = await deriveLegacyMigrationKey(account.ownerKey, claims);
+  const directory = directoryStub(env, account.ownerKey);
+  const existing = await directory.getLegacyMigrationResult(migrationKey);
+  if (existing) {
+    const response = appendCookies(
+      successJson({ migration: existing, idempotent: true }),
+      account.session.cookies
+    );
+    response.headers.append("Set-Cookie", clearLegacyChatMigrationCookie());
+    return response;
+  }
+
+  const chats = await migrateLegacyChatMessages(env, account, manifest);
+  const result: LegacyChatMigrationResult = {
+    legacyUserId: manifest.legacyUserId,
+    imported: chats.filter((chat) => chat.status === "imported").length,
+    skipped: chats.filter((chat) => chat.status === "skipped_nonempty").length,
+    empty: chats.filter((chat) => chat.status === "empty_source").length,
+    chats,
+    completedAt: Date.now()
+  };
+  const recorded = await directory.recordLegacyMigrationResult(
+    migrationKey,
+    manifest.legacyUserId,
+    await digestLegacyChatManifest(manifest),
+    result
+  );
+  const response = appendCookies(
+    successJson({ migration: recorded, idempotent: false }),
+    account.session.cookies
+  );
+  response.headers.append("Set-Cookie", clearLegacyChatMigrationCookie());
+  return response;
+}
+
 function withSessionCookies(response: Response, cookies: string[]) {
   if (cookies.length === 0) return response;
   try {
@@ -364,15 +627,23 @@ export async function handleAccountChatRoutes(
   env: Env
 ): Promise<Response | null> {
   const url = new URL(request.url);
+  const isMigrationPrepareRoute =
+    url.pathname === "/api/chat-migration/prepare";
+  const isMigrationImportRoute = url.pathname === "/api/chats/import-legacy";
   const isDirectoryRoute =
     url.pathname === "/api/chats" || url.pathname.startsWith("/api/chats/");
   const isAgentRoute =
     url.pathname === "/api/account-chat" ||
     url.pathname.startsWith("/api/account-chat/");
-  if (!isDirectoryRoute && !isAgentRoute) return null;
+  if (!isMigrationPrepareRoute && !isDirectoryRoute && !isAgentRoute) {
+    return null;
+  }
 
   const requestId = getRequestId(request);
   try {
+    if (isMigrationPrepareRoute) {
+      return await prepareLegacyChatMigration(request, env);
+    }
     if (!isSameOriginAccountChatRequest(request)) {
       throw new ApiError(
         "AUTHENTICATION_REQUIRED",
@@ -381,6 +652,9 @@ export async function handleAccountChatRoutes(
       );
     }
     const account = await resolveAuthenticatedAccount(request, env);
+    if (isMigrationImportRoute) {
+      return await importLegacyChats(request, env, account);
+    }
     return isDirectoryRoute
       ? await handleDirectoryApi(request, env, account)
       : await handleAccountAgentRoute(request, env, account);

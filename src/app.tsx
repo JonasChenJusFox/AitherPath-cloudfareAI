@@ -2,6 +2,7 @@ import {
   Suspense,
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type RefObject
@@ -53,6 +54,8 @@ import {
 
 const CHAT_REVIEW_LIMIT = 30;
 const USER_ID_KEY = "workinghelper_user_id";
+const CHAT_MIGRATION_PENDING_PREFIX = "workinghelper_chat_migration_pending_";
+const CHAT_MIGRATION_COMPLETE_PREFIX = "workinghelper_chat_migration_complete_";
 
 type ChatReview = {
   id: string;
@@ -75,6 +78,23 @@ type GmailStatus = {
   connected: boolean;
   email?: string;
   placeholderEmail?: string;
+};
+
+type AccountSyncState = "idle" | "syncing" | "synced" | "error";
+
+type LegacyChatMigrationPayload = {
+  legacyUserId: string;
+  reviews: ChatReview[];
+};
+
+type ChatMigrationResponse = {
+  data?: {
+    migration?: {
+      status?: string;
+      reason?: string;
+    };
+  };
+  error?: { message?: string };
 };
 
 type LinkedInStatus = {
@@ -134,6 +154,56 @@ function saveChatReviews(userId: string, reviews: ChatReview[]) {
     getReviewStorageKey(userId),
     JSON.stringify(reviews.slice(0, CHAT_REVIEW_LIMIT))
   );
+}
+
+function getLegacyChatMigrationPayload(
+  userId: string,
+  reviews = loadChatReviews(userId)
+): LegacyChatMigrationPayload {
+  return {
+    legacyUserId: userId,
+    // A newly opened anonymous browser always has one local "New chat" row,
+    // even when no transcript exists. Do not turn that placeholder into a
+    // cross-device account chat during migration.
+    reviews: reviews
+      .filter(
+        (review) =>
+          review.title.trim().toLowerCase() !== "new chat" ||
+          review.createdAt !== undefined
+      )
+      .slice(0, CHAT_REVIEW_LIMIT)
+  };
+}
+
+function getChatMigrationPendingKey(userId: string) {
+  return `${CHAT_MIGRATION_PENDING_PREFIX}${userId}`;
+}
+
+function getChatMigrationCompleteKey(userId: string) {
+  return `${CHAT_MIGRATION_COMPLETE_PREFIX}${userId}`;
+}
+
+async function chatMigrationRequest(
+  path: "/api/chat-migration/prepare" | "/api/chats/import-legacy",
+  payload: LegacyChatMigrationPayload,
+  signal?: AbortSignal
+) {
+  const response = await fetch(path, {
+    method: "POST",
+    cache: "no-store",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+    signal
+  });
+  const body = (await response
+    .json()
+    .catch(() => ({}))) as ChatMigrationResponse;
+  if (!response.ok) {
+    throw new Error(
+      body.error?.message || "Unable to migrate local chats to this account."
+    );
+  }
+  return body;
 }
 
 function createReviewTitle(text: string) {
@@ -643,11 +713,19 @@ function Chat({
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const accountChatQuery = useMemo(() => ({ chatId }), [chatId]);
 
   const agent = useAgent<ChatAgent>({
     agent: "ChatAgent",
     ...(accountChat
-      ? { basePath: "api/account-chat", query: { chatId } }
+      ? {
+          basePath: "api/account-chat",
+          // useAgentChat keys its initial-message cache by agent name, not by
+          // query string. Including chatId here prevents one account chat from
+          // hydrating with another chat's cached messages.
+          name: chatId,
+          query: accountChatQuery
+        }
       : { name: agentName }),
     onOpen: useCallback(() => setConnected(true), []),
     onClose: useCallback(() => setConnected(false), []),
@@ -1169,6 +1247,9 @@ type SidebarContentProps = {
   cancelEditingReview: () => void;
   deleteReview: (reviewId: string) => void;
   disconnectGmail: () => void;
+  loginWithGoogle: () => void;
+  accountSyncState: AccountSyncState;
+  accountSyncError: string | null;
   linkedInStatus: LinkedInStatus;
   connectLinkedIn: () => void;
   uploadResume: (file: File) => Promise<void>;
@@ -1191,6 +1272,9 @@ function SidebarContent({
   cancelEditingReview,
   deleteReview,
   disconnectGmail,
+  loginWithGoogle,
+  accountSyncState,
+  accountSyncError,
   linkedInStatus,
   connectLinkedIn,
   uploadResume,
@@ -1349,9 +1433,7 @@ function SidebarContent({
         )}
         <Button
           variant="secondary"
-          onClick={() => {
-            window.location.href = "/auth/google";
-          }}
+          onClick={loginWithGoogle}
           className="w-full justify-center mb-3"
         >
           {gmailStatus.connected ? "Switch account" : "Log in"}
@@ -1366,12 +1448,37 @@ function SidebarContent({
           </Button>
         )}
         <div className="space-y-1">
-          <Text size="xs" variant="secondary">
-            Local user: {userId.slice(-8)}
-          </Text>
-          <Text size="xs" variant="secondary">
-            Google account: {gmailStatus.email || "Not connected"}
-          </Text>
+          {gmailStatus.connected ? (
+            <>
+              <Text size="xs" variant="secondary">
+                Google account: {gmailStatus.email || "Connected"}
+              </Text>
+              <Text size="xs" variant="secondary">
+                Account chats:{" "}
+                {accountSyncState === "syncing"
+                  ? "Syncing..."
+                  : accountSyncState === "synced"
+                    ? "Synced across devices"
+                    : accountSyncState === "error"
+                      ? "Sync needs attention"
+                      : "Waiting to sync"}
+              </Text>
+              {accountSyncError && (
+                <Text size="xs" variant="secondary">
+                  {accountSyncError}
+                </Text>
+              )}
+            </>
+          ) : (
+            <>
+              <Text size="xs" variant="secondary">
+                Anonymous session: {userId.slice(-8)}
+              </Text>
+              <Text size="xs" variant="secondary">
+                Chats are stored only in this browser.
+              </Text>
+            </>
+          )}
         </div>
       </div>
     </>
@@ -1400,7 +1507,13 @@ export default function App() {
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [editingChatId, setEditingChatId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState("");
+  const [accountSyncState, setAccountSyncState] =
+    useState<AccountSyncState>("idle");
+  const [accountSyncError, setAccountSyncError] = useState<string | null>(null);
   const editInputRef = useRef<HTMLInputElement>(null);
+  const authGenerationRef = useRef(0);
+  const authRequestAbortRef = useRef<AbortController | null>(null);
+  const accountChatsAbortRef = useRef<AbortController | null>(null);
 
   const linkedInStatusUrl = `/api/linkedin/connect/status?name=${encodeURIComponent(userId)}`;
 
@@ -1511,12 +1624,44 @@ export default function App() {
     if (!gmailStatus.connected) saveChatReviews(userId, reviews);
   }, [gmailStatus.connected, userId, reviews]);
 
-  const loadAccountChats = useCallback(async () => {
-    setChatDirectoryReady(false);
+  const invalidateAuthRequests = useCallback(() => {
+    authGenerationRef.current += 1;
+    authRequestAbortRef.current?.abort();
+    accountChatsAbortRef.current?.abort();
+    authRequestAbortRef.current = null;
+    accountChatsAbortRef.current = null;
+    return authGenerationRef.current;
+  }, []);
+
+  const restoreAnonymousChats = useCallback(() => {
+    const anonymousReviews = loadChatReviews(userId);
+    setReviews(anonymousReviews);
+    setActiveChatId(anonymousReviews[0].id);
+    setChatDirectoryReady(true);
     setAccountChatsLoaded(false);
     setChatDirectoryError(null);
+    setAccountSyncState("idle");
+    setAccountSyncError(null);
+  }, [userId]);
+
+  const loadAccountChats = useCallback(async (generation: number) => {
+    accountChatsAbortRef.current?.abort();
+    const controller = new AbortController();
+    accountChatsAbortRef.current = controller;
+    const isCurrent = () =>
+      authGenerationRef.current === generation && !controller.signal.aborted;
+
+    if (isCurrent()) {
+      setChatDirectoryReady(false);
+      setAccountChatsLoaded(false);
+      setChatDirectoryError(null);
+    }
+
     try {
-      const data = await accountChatsRequest();
+      const data = await accountChatsRequest("", {
+        signal: controller.signal
+      });
+      if (!isCurrent()) return false;
       const accountReviews = data.reviews || [];
       if (accountReviews.length === 0) {
         throw new Error("The account chat directory is empty.");
@@ -1528,40 +1673,156 @@ export default function App() {
           : accountReviews[0].id
       );
       setAccountChatsLoaded(true);
+      return true;
     } catch (error) {
+      if (
+        controller.signal.aborted ||
+        authGenerationRef.current !== generation
+      ) {
+        return false;
+      }
       setChatDirectoryError(
         error instanceof Error ? error.message : "Unable to load account chats."
       );
+      return false;
     } finally {
-      setChatDirectoryReady(true);
+      if (isCurrent()) setChatDirectoryReady(true);
+      if (accountChatsAbortRef.current === controller) {
+        accountChatsAbortRef.current = null;
+      }
     }
   }, []);
 
+  const syncAccountChats = useCallback(
+    async (generation: number, signal?: AbortSignal) => {
+      if (authGenerationRef.current !== generation || signal?.aborted) return;
+      setAccountSyncState("syncing");
+      setAccountSyncError(null);
+
+      const migrationPayload = getLegacyChatMigrationPayload(userId);
+      const migrationPending =
+        localStorage.getItem(getChatMigrationPendingKey(userId)) === "1";
+      const migrationComplete =
+        localStorage.getItem(getChatMigrationCompleteKey(userId)) === "1";
+      let migrationError: string | null = null;
+
+      if (migrationPayload.reviews.length > 0 && !migrationComplete) {
+        try {
+          // The server validates this manifest against the short HttpOnly ticket
+          // prepared immediately before the Google OAuth redirect.
+          let migration = await chatMigrationRequest(
+            "/api/chats/import-legacy",
+            migrationPayload,
+            signal
+          );
+
+          if (migration.data?.migration?.reason === "no_ticket") {
+            // Existing signed-in browsers may first see this feature after a
+            // deployment, without having passed through the new pre-OAuth step.
+            // Prepare and consume a same-origin ticket in-place once.
+            await chatMigrationRequest(
+              "/api/chat-migration/prepare",
+              migrationPayload,
+              signal
+            );
+            localStorage.setItem(getChatMigrationPendingKey(userId), "1");
+            migration = await chatMigrationRequest(
+              "/api/chats/import-legacy",
+              migrationPayload,
+              signal
+            );
+          }
+
+          if (migration.data?.migration?.reason === "no_ticket") {
+            throw new Error(
+              "Local chat migration authorization could not be established. Your browser chats were kept for a later retry."
+            );
+          }
+          localStorage.setItem(getChatMigrationCompleteKey(userId), "1");
+          localStorage.removeItem(getChatMigrationPendingKey(userId));
+        } catch (error) {
+          if (signal?.aborted || authGenerationRef.current !== generation) {
+            return;
+          }
+          migrationError =
+            error instanceof Error
+              ? error.message
+              : "Unable to import chats from this browser.";
+        }
+      } else if (migrationPending && migrationComplete) {
+        localStorage.removeItem(getChatMigrationPendingKey(userId));
+      }
+
+      if (authGenerationRef.current !== generation || signal?.aborted) return;
+      const loaded = await loadAccountChats(generation);
+      if (authGenerationRef.current !== generation || signal?.aborted) return;
+
+      if (loaded && !migrationError) {
+        setAccountSyncState("synced");
+      } else {
+        setAccountSyncState("error");
+        setAccountSyncError(
+          migrationError || "Account chats could not be synchronized."
+        );
+      }
+    },
+    [loadAccountChats, userId]
+  );
+
   const refreshGmailStatus = useCallback(async () => {
+    const generation = invalidateAuthRequests();
+    const controller = new AbortController();
+    authRequestAbortRef.current = controller;
+
     try {
-      const response = await fetch("/api/gmail/status");
-      if (!response.ok) return;
+      const response = await fetch("/api/gmail/status", {
+        cache: "no-store",
+        signal: controller.signal
+      });
+      if (!response.ok) {
+        throw new Error("Unable to verify the Google account session.");
+      }
       const status = (await response.json()) as GmailStatus;
+      if (
+        controller.signal.aborted ||
+        authGenerationRef.current !== generation
+      ) {
+        return;
+      }
       setGmailStatus(status);
       if (status.connected) {
         setEntryMode("chat");
-        await loadAccountChats();
+        await syncAccountChats(generation, controller.signal);
       } else {
-        const anonymousReviews = loadChatReviews(userId);
-        setReviews(anonymousReviews);
-        setActiveChatId(anonymousReviews[0].id);
-        setChatDirectoryReady(true);
-        setAccountChatsLoaded(false);
-        setChatDirectoryError(null);
+        restoreAnonymousChats();
       }
     } catch (error) {
+      if (
+        controller.signal.aborted ||
+        authGenerationRef.current !== generation
+      ) {
+        return;
+      }
       console.error("Failed to load Gmail status:", error);
+      setGmailStatus((current) => ({
+        ...current,
+        connected: false,
+        email: undefined
+      }));
+      restoreAnonymousChats();
+    } finally {
+      if (authRequestAbortRef.current === controller) {
+        authRequestAbortRef.current = null;
+      }
     }
-  }, [loadAccountChats, userId]);
+  }, [invalidateAuthRequests, restoreAnonymousChats, syncAccountChats]);
 
   useEffect(() => {
-    refreshGmailStatus();
-  }, [refreshGmailStatus]);
+    void refreshGmailStatus();
+    return () => {
+      invalidateAuthRequests();
+    };
+  }, [invalidateAuthRequests, refreshGmailStatus]);
 
   useEffect(() => {
     if (editingChatId) {
@@ -1570,21 +1831,91 @@ export default function App() {
     }
   }, [editingChatId]);
 
+  const loginWithGoogle = useCallback(async () => {
+    const generation = invalidateAuthRequests();
+    const controller = new AbortController();
+    authRequestAbortRef.current = controller;
+    const localReviews = gmailStatus.connected
+      ? loadChatReviews(userId)
+      : reviews.slice(0, CHAT_REVIEW_LIMIT);
+    // Keep the complete anonymous directory in browser storage. In particular,
+    // do not erase its default empty row merely because that row is excluded
+    // from the server migration manifest.
+    saveChatReviews(userId, localReviews);
+    const migrationPayload = getLegacyChatMigrationPayload(
+      userId,
+      localReviews
+    );
+    const migrationComplete =
+      localStorage.getItem(getChatMigrationCompleteKey(userId)) === "1";
+
+    if (!migrationComplete && migrationPayload.reviews.length > 0) {
+      try {
+        await chatMigrationRequest(
+          "/api/chat-migration/prepare",
+          migrationPayload,
+          controller.signal
+        );
+        if (
+          authGenerationRef.current === generation &&
+          !controller.signal.aborted
+        ) {
+          localStorage.setItem(getChatMigrationPendingKey(userId), "1");
+        }
+      } catch (error) {
+        // Login remains available if preparation fails. The legacy directory is
+        // deliberately kept in localStorage so a later login can retry it.
+        console.error("Unable to prepare local chat migration:", error);
+      }
+    }
+
+    if (
+      authGenerationRef.current === generation &&
+      !controller.signal.aborted
+    ) {
+      window.location.assign("/auth/google");
+    }
+  }, [gmailStatus.connected, invalidateAuthRequests, reviews, userId]);
+
   const disconnectGmail = useCallback(async () => {
-    await fetch("/auth/google/logout");
-    setGmailStatus((current) => ({
-      ...current,
-      connected: false,
-      email: undefined
-    }));
-    const anonymousReviews = loadChatReviews(userId);
-    setReviews(anonymousReviews);
-    setActiveChatId(anonymousReviews[0].id);
-    setChatDirectoryReady(true);
-    setAccountChatsLoaded(false);
-    setChatDirectoryError(null);
-    setEntryMode("welcome");
-  }, [userId]);
+    const generation = invalidateAuthRequests();
+    const controller = new AbortController();
+    authRequestAbortRef.current = controller;
+    try {
+      const response = await fetch("/auth/google/logout", {
+        cache: "no-store",
+        signal: controller.signal
+      });
+      if (!response.ok) throw new Error("Unable to log out.");
+      if (
+        controller.signal.aborted ||
+        authGenerationRef.current !== generation
+      ) {
+        return;
+      }
+      setGmailStatus((current) => ({
+        ...current,
+        connected: false,
+        email: undefined
+      }));
+      restoreAnonymousChats();
+      setEntryMode("welcome");
+    } catch (error) {
+      if (
+        controller.signal.aborted ||
+        authGenerationRef.current !== generation
+      ) {
+        return;
+      }
+      setChatDirectoryError(
+        error instanceof Error ? error.message : "Unable to log out."
+      );
+    } finally {
+      if (authRequestAbortRef.current === controller) {
+        authRequestAbortRef.current = null;
+      }
+    }
+  }, [invalidateAuthRequests, restoreAnonymousChats]);
 
   const uploadResume = useCallback(
     async (file: File) => {
@@ -1826,9 +2157,7 @@ export default function App() {
   if (entryMode === "welcome") {
     return (
       <WelcomeScreen
-        onLogin={() => {
-          window.location.href = "/auth/google";
-        }}
+        onLogin={() => void loginWithGoogle()}
         onAnonymousLogin={() => setEntryMode("chat")}
       />
     );
@@ -1852,7 +2181,7 @@ export default function App() {
             <Button
               variant="primary"
               className="mt-5 w-full justify-center"
-              onClick={() => void loadAccountChats()}
+              onClick={() => void refreshGmailStatus()}
             >
               Retry
             </Button>
@@ -1908,6 +2237,9 @@ export default function App() {
                 cancelEditingReview={cancelEditingReview}
                 deleteReview={deleteReview}
                 disconnectGmail={disconnectGmail}
+                loginWithGoogle={() => void loginWithGoogle()}
+                accountSyncState={accountSyncState}
+                accountSyncError={accountSyncError}
                 linkedInStatus={linkedInStatus}
                 connectLinkedIn={connectLinkedIn}
                 uploadResume={uploadResume}
@@ -1934,6 +2266,9 @@ export default function App() {
             cancelEditingReview={cancelEditingReview}
             deleteReview={deleteReview}
             disconnectGmail={disconnectGmail}
+            loginWithGoogle={() => void loginWithGoogle()}
+            accountSyncState={accountSyncState}
+            accountSyncError={accountSyncError}
             linkedInStatus={linkedInStatus}
             connectLinkedIn={connectLinkedIn}
             uploadResume={uploadResume}
