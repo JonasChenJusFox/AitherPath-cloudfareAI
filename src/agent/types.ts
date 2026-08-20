@@ -40,6 +40,22 @@ export type MemoryEntry = {
   similarity?: number;
 };
 
+export type ScheduledGmailEmailInput = {
+  to: string;
+  subject: string;
+  body: string;
+  scheduledAt: string;
+  timeZone: string;
+};
+
+export type ScheduledGmailEmailResult = {
+  scheduled: true;
+  scheduleId: string;
+  workflowId: string;
+  scheduledAt: string;
+  timeZone: string;
+};
+
 export type AgentToolContext = {
   env: Env;
   latestUserText: string;
@@ -56,6 +72,9 @@ export type AgentToolContext = {
   startMeetingWorkflow?: (
     params: ScheduleMeetingWorkflowParams
   ) => Promise<string>;
+  startScheduledEmailWorkflow?: (
+    input: ScheduledGmailEmailInput
+  ) => Promise<ScheduledGmailEmailResult>;
   startRecommendedApplicationWorkflow?: (
     evaluationId: string
   ) => Promise<{ runId: string; workflowId: string }>;

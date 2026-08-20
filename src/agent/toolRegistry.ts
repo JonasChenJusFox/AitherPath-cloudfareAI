@@ -9,6 +9,7 @@ import { createWeatherTools } from "./tools/weather";
 import { createResumeTools } from "./tools/resume";
 import { createEvaluationTools } from "./tools/evaluation";
 import { createApplicationTools } from "./tools/applications";
+import { createTimeZoneTools } from "./tools/timeZone";
 
 export function createToolRegistry(context: AgentToolContext) {
   return {
@@ -21,7 +22,8 @@ export function createToolRegistry(context: AgentToolContext) {
     ...createWeatherTools(context),
     ...createResumeTools(context),
     ...createEvaluationTools(context),
-    ...createApplicationTools(context)
+    ...createApplicationTools(context),
+    ...createTimeZoneTools(context)
   };
 }
 

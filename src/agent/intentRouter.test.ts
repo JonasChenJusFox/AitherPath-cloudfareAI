@@ -10,9 +10,36 @@ describe("intent tool routing", () => {
   });
 
   it("selects Gmail inbox for an inbox request", () => {
-    expect(selectActiveTools("Summarize my recent inbox emails")).toContain(
-      "listGmailInbox"
+    const tools = selectActiveTools("Summarize my recent inbox emails");
+    expect(tools).toContain("listGmailInbox");
+    expect(tools).toContain("sendGmailEmail");
+    expect(tools).toContain("scheduleGmailEmail");
+  });
+
+  it("selects scheduled email and time-zone confirmation", () => {
+    const tools = selectActiveTools(
+      "Schedule an email tomorrow at 9am in America/New_York time zone"
     );
+    expect(tools).toContain("scheduleGmailEmail");
+    expect(tools).toContain("setDefaultTimeZone");
+  });
+
+  it("selects scheduled email for a Chinese request", () => {
+    const tools = selectActiveTools(
+      "明天上午九点按 America/New_York 时区给 Alex 发一封邮件"
+    );
+
+    expect(tools).toContain("scheduleGmailEmail");
+    expect(tools).toContain("setDefaultTimeZone");
+  });
+
+  it("offers default-time-zone confirmation for a bare explicit IANA zone", () => {
+    const tools = selectActiveTools(
+      "Email Alex tomorrow at 9am America/New_York"
+    );
+
+    expect(tools).toContain("scheduleGmailEmail");
+    expect(tools).toContain("setDefaultTimeZone");
   });
 
   it("selects calendar read tools for a schedule query", () => {
@@ -101,5 +128,7 @@ describe("intent tool routing", () => {
     expect(tools).not.toContain("startDirectApplicationDraft");
     expect(tools).not.toContain("approveApplicationSubmission");
     expect(tools).not.toContain("sendGmailEmail");
+    expect(tools).not.toContain("scheduleGmailEmail");
+    expect(tools).not.toContain("setDefaultTimeZone");
   });
 });

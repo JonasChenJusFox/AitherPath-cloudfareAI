@@ -360,13 +360,21 @@ const mappingSchema = {
 } as const;
 
 type ResponsesBody = {
+  status?: string;
   output_text?: string;
   output?: Array<{
     type?: string;
     content?: Array<{ type?: string; text?: string }>;
   }>;
   error?: { message?: string } | string;
+  incomplete_details?: { reason?: string } | null;
 };
+
+const LLM_MAPPING_BATCH_SIZE = 12;
+const LLM_MAPPING_CONCURRENCY = 3;
+const MAX_LLM_OPTIONS_PER_FIELD = 50;
+const MAX_INCOMPLETE_SPLIT_DEPTH = 2;
+const LLM_MAPPING_TIMEOUT_MS = 30_000;
 
 /**
  * Deliberately value-free field metadata that may be sent to the mapping LLM.
@@ -438,12 +446,18 @@ function llmFieldDescriptor(field: FormFieldDescriptor): LlmFieldDescriptor {
     placeholder: field.placeholder,
     autocomplete: field.autocomplete,
     required: field.required,
-    options: field.options ? [...field.options] : undefined,
-    optionDetails: field.optionDetails?.map((option) => ({
-      label: option.label,
-      value: option.value,
-      disabled: option.disabled
-    })),
+    // A country, school or location selector can expose thousands of options.
+    // The field label and a bounded sample are sufficient for semantic
+    // mapping; sending every option can make a single field larger than the
+    // rest of the batch and needlessly consume model context.
+    options: field.options?.slice(0, MAX_LLM_OPTIONS_PER_FIELD),
+    optionDetails: field.optionDetails
+      ?.slice(0, MAX_LLM_OPTIONS_PER_FIELD)
+      .map((option) => ({
+        label: option.label,
+        value: option.value,
+        disabled: option.disabled
+      })),
     multiple: field.multiple,
     disabled: field.disabled,
     repeatKind: field.repeatKind,
@@ -464,6 +478,169 @@ function outputText(body: ResponsesBody) {
     }
   }
   return null;
+}
+
+type ModelMapping = Omit<FieldMapping, "valueSource"> & {
+  canonicalKey: CanonicalProfileKey | null;
+};
+
+type MappingBatchResult =
+  | { kind: "complete"; mappings: ModelMapping[] }
+  | { kind: "incomplete"; reason?: string }
+  | { kind: "failed" };
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function normalizeModelMapping(
+  value: unknown,
+  expectedFieldIds: ReadonlySet<string>
+): ModelMapping | null {
+  if (!isRecord(value) || typeof value.fieldId !== "string") return null;
+  if (!expectedFieldIds.has(value.fieldId)) return null;
+
+  const canonicalKey = value.canonicalKey;
+  if (
+    canonicalKey !== null &&
+    (typeof canonicalKey !== "string" ||
+      !ALLOWED_PROFILE_KEYS.includes(canonicalKey as CanonicalProfileKey))
+  ) {
+    return null;
+  }
+  if (
+    typeof value.confidence !== "number" ||
+    !Number.isFinite(value.confidence) ||
+    typeof value.requiresUser !== "boolean" ||
+    typeof value.sensitive !== "boolean" ||
+    !Array.isArray(value.evidence)
+  ) {
+    return null;
+  }
+
+  return {
+    fieldId: value.fieldId,
+    canonicalKey: canonicalKey as CanonicalProfileKey | null,
+    confidence: Math.max(0, Math.min(1, value.confidence)),
+    requiresUser: value.requiresUser,
+    sensitive: value.sensitive,
+    evidence: value.evidence
+      .filter((item): item is string => typeof item === "string")
+      .slice(0, 3)
+  };
+}
+
+async function requestMappingBatch(
+  env: Env,
+  fields: FormFieldDescriptor[]
+): Promise<MappingBatchResult> {
+  try {
+    const response = await fetch("https://api.openai.com/v1/responses", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${env.OPENAI_API_KEY.trim()}`,
+        "Content-Type": "application/json"
+      },
+      signal: AbortSignal.timeout(LLM_MAPPING_TIMEOUT_MS),
+      body: JSON.stringify({
+        model: env.OPENAI_MODEL?.trim() || "gpt-5.4-mini",
+        store: false,
+        input: [
+          {
+            role: "system",
+            content:
+              "Map application form fields to the allowed applicant profile keys. Use only the supplied descriptors. Never infer a value. Mark legal, work authorization, sponsorship, demographic, disability, veteran, salary, and free-text screening questions as requiresUser. Return null when no key is appropriate."
+          },
+          {
+            role: "user",
+            content: JSON.stringify({
+              allowedKeys: ALLOWED_PROFILE_KEYS,
+              fields: fields.map(llmFieldDescriptor)
+            })
+          }
+        ],
+        text: {
+          format: {
+            type: "json_schema",
+            name: "application_field_mappings",
+            strict: true,
+            schema: mappingSchema
+          }
+        },
+        max_output_tokens: 3000
+      })
+    });
+
+    if (!response.ok) return { kind: "failed" };
+
+    const body = (await response.json()) as ResponsesBody;
+    if (body.status === "incomplete") {
+      return {
+        kind: "incomplete",
+        reason: body.incomplete_details?.reason
+      };
+    }
+
+    const text = outputText(body);
+    if (!text) return { kind: "failed" };
+
+    const parsed = JSON.parse(text) as unknown;
+    if (!isRecord(parsed) || !Array.isArray(parsed.mappings)) {
+      return { kind: "failed" };
+    }
+
+    const expectedFieldIds = new Set(fields.map((field) => field.fieldId));
+    return {
+      kind: "complete",
+      mappings: parsed.mappings
+        .map((item) => normalizeModelMapping(item, expectedFieldIds))
+        .filter((item): item is ModelMapping => Boolean(item))
+    };
+  } catch {
+    // Field mapping is advisory. A network failure, malformed upstream JSON,
+    // or an invalid structured payload must not abort the browser workflow;
+    // unresolved fields are returned as explicit user-required fallbacks.
+    return { kind: "failed" };
+  }
+}
+
+async function mapAmbiguousBatch(
+  env: Env,
+  fields: FormFieldDescriptor[],
+  results: Map<string, FieldMapping>,
+  splitDepth = 0
+): Promise<void> {
+  const batch = await requestMappingBatch(env, fields);
+  if (batch.kind === "complete") {
+    for (const item of batch.mappings) {
+      results.set(item.fieldId, {
+        ...item,
+        valueSource: item.canonicalKey ? "profile" : "missing"
+      });
+    }
+    return;
+  }
+
+  if (
+    batch.kind === "incomplete" &&
+    batch.reason === "max_output_tokens" &&
+    fields.length > 1 &&
+    splitDepth < MAX_INCOMPLETE_SPLIT_DEPTH
+  ) {
+    const midpoint = Math.ceil(fields.length / 2);
+    await mapAmbiguousBatch(
+      env,
+      fields.slice(0, midpoint),
+      results,
+      splitDepth + 1
+    );
+    await mapAmbiguousBatch(
+      env,
+      fields.slice(midpoint),
+      results,
+      splitDepth + 1
+    );
+  }
 }
 
 export async function mapFormFields(env: Env, fields: FormFieldDescriptor[]) {
@@ -496,61 +673,24 @@ export async function mapFormFields(env: Env, fields: FormFieldDescriptor[]) {
       );
   }
 
-  const response = await fetch("https://api.openai.com/v1/responses", {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${env.OPENAI_API_KEY.trim()}`,
-      "Content-Type": "application/json"
-    },
-    body: JSON.stringify({
-      model: env.OPENAI_MODEL?.trim() || "gpt-5.4-mini",
-      store: false,
-      input: [
-        {
-          role: "system",
-          content:
-            "Map application form fields to the allowed applicant profile keys. Use only the supplied descriptors. Never infer a value. Mark legal, work authorization, sponsorship, demographic, disability, veteran, salary, and free-text screening questions as requiresUser. Return null when no key is appropriate."
-        },
-        {
-          role: "user",
-          content: JSON.stringify({
-            allowedKeys: ALLOWED_PROFILE_KEYS,
-            fields: ambiguous.map(llmFieldDescriptor)
-          })
-        }
-      ],
-      text: {
-        format: {
-          type: "json_schema",
-          name: "application_field_mappings",
-          strict: true,
-          schema: mappingSchema
-        }
-      },
-      max_output_tokens: 3000
-    })
-  });
-  if (response.ok) {
-    const body = (await response.json()) as ResponsesBody;
-    const text = outputText(body);
-    if (text) {
-      const parsed = JSON.parse(text) as {
-        mappings: Array<
-          Omit<FieldMapping, "valueSource"> & {
-            canonicalKey: CanonicalProfileKey | null;
-          }
-        >;
-      };
-      for (const item of parsed.mappings) {
-        if (!ambiguous.some((field) => field.fieldId === item.fieldId))
-          continue;
-        results.set(item.fieldId, {
-          ...item,
-          confidence: Math.max(0, Math.min(1, item.confidence)),
-          valueSource: item.canonicalKey ? "profile" : "missing"
-        });
-      }
-    }
+  const batches = Array.from(
+    { length: Math.ceil(ambiguous.length / LLM_MAPPING_BATCH_SIZE) },
+    (_, index) =>
+      ambiguous.slice(
+        index * LLM_MAPPING_BATCH_SIZE,
+        (index + 1) * LLM_MAPPING_BATCH_SIZE
+      )
+  );
+  for (
+    let index = 0;
+    index < batches.length;
+    index += LLM_MAPPING_CONCURRENCY
+  ) {
+    await Promise.all(
+      batches
+        .slice(index, index + LLM_MAPPING_CONCURRENCY)
+        .map((batch) => mapAmbiguousBatch(env, batch, results))
+    );
   }
 
   return fields

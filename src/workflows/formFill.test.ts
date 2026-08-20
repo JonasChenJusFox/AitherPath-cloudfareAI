@@ -10,6 +10,7 @@ import {
   INTERRUPT_TIMEOUT,
   approvalContext,
   browserActionMayHaveActed,
+  classifyBrowserRetryError,
   hasConfirmedSubmission,
   isSamePageStructuralAction,
   isApprovalContextMismatch,
@@ -45,6 +46,61 @@ function applicationPageResult(
 }
 
 describe("form-fill workflow error classification", () => {
+  it.each([
+    [
+      new Error("Unable to create new browser: code: 429"),
+      "browser_capacity_exhausted",
+      "capacity"
+    ],
+    [
+      new Error("The session no longer exists."),
+      "browser_session_unavailable",
+      "session"
+    ],
+    [
+      new Error("The Workflow step result exceeded the 1 MiB limit."),
+      "workflow_resource_limit",
+      "resource"
+    ],
+    [new Error("Unexpected end of JSON input"), "form_mapping_failed", "form"],
+    [
+      new Error("The browser operation timed out."),
+      "browser_step_timed_out",
+      "timeout"
+    ],
+    [
+      new Error("Navigation failed: net::ERR_NAME_NOT_RESOLVED"),
+      "page_navigation_failed",
+      "navigation"
+    ],
+    [new Error("A selector disappeared."), "browser_step_failed", "unknown"]
+  ])(
+    "maps provider failures to safe retry diagnostics: %s",
+    (error, errorCode, errorCategory) => {
+      expect(classifyBrowserRetryError(error)).toEqual({
+        errorCode,
+        errorCategory
+      });
+    }
+  );
+
+  it("classifies wrapped session failures without returning sensitive text", () => {
+    const diagnostic = classifyBrowserRetryError(
+      new Error("Workflow step failed", {
+        cause: new Error(
+          "Browser session expired at https://ats.example/apply?token=secret-value"
+        )
+      })
+    );
+
+    expect(diagnostic).toEqual({
+      errorCode: "browser_session_unavailable",
+      errorCategory: "session"
+    });
+    expect(JSON.stringify(diagnostic)).not.toContain("secret-value");
+    expect(JSON.stringify(diagnostic)).not.toContain("ats.example");
+  });
+
   it.each([
     new Error("The durable wait timed out."),
     "Workflow timeout while waiting for input",
@@ -138,6 +194,22 @@ describe("form-fill workflow error classification", () => {
       expect(isRecoverableBrowserError(error)).toBe(true);
     }
   );
+
+  it("persists only classified retry diagnostics at the durable checkpoint", () => {
+    const source = readFileSync(
+      new URL("./formFill.ts", import.meta.url),
+      "utf8"
+    );
+    const branch = source.slice(
+      source.indexOf("const pauseForRetry"),
+      source.indexOf("const pauseForManualReview")
+    );
+
+    expect(branch).toContain("classifyBrowserRetryError(error)");
+    expect(branch).toContain("...diagnostic");
+    expect(branch).toContain("retryAttempt: retrySequence");
+    expect(branch).not.toContain("error: errorMessage(error)");
+  });
 });
 
 describe("form-fill workflow submission evidence", () => {

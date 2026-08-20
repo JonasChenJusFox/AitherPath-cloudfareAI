@@ -61,6 +61,31 @@ describe("pending side-effect confirmation", () => {
     expect(repository.get("call-1")?.status).toBe("pending");
   });
 
+  it("tracks scheduled email and time-zone approvals independently", () => {
+    const repository = new MemoryPendingActionRepository();
+    const service = new PendingActionService(
+      repository,
+      "session-a",
+      () => 1000
+    );
+    const scheduled = {
+      ...email,
+      scheduledAt: "2026-08-21T09:00:00-04:00",
+      timeZone: "America/New_York"
+    };
+
+    service.prepare("schedule-1", "scheduleGmailEmail", scheduled, scheduled);
+    service.prepare(
+      "timezone-1",
+      "setDefaultTimeZone",
+      { timeZone: scheduled.timeZone },
+      { timeZone: scheduled.timeZone }
+    );
+
+    expect(repository.get("schedule-1")?.status).toBe("pending");
+    expect(repository.get("timezone-1")?.status).toBe("pending");
+  });
+
   it("executes a matching approved action exactly once", async () => {
     const repository = new MemoryPendingActionRepository();
     const service = new PendingActionService(

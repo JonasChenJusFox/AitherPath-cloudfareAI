@@ -1,6 +1,10 @@
 export const PENDING_ACTION_TTL_MS = 10 * 60 * 1000;
 
-export type PendingActionToolName = "sendGmailEmail" | "createCalendarEvent";
+export type PendingActionToolName =
+  | "sendGmailEmail"
+  | "scheduleGmailEmail"
+  | "setDefaultTimeZone"
+  | "createCalendarEvent";
 
 export type PendingActionStatus =
   | "pending"

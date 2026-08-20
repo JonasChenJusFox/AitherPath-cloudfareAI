@@ -44,6 +44,8 @@ type Browser = Awaited<
 >;
 type Page = Awaited<ReturnType<Browser["newPage"]>>;
 
+export const MAX_APPLICATION_RESULT_OPTIONS = 100;
+
 export type BrowserStepInput = {
   url: string;
   pageIndex: number;
@@ -54,6 +56,8 @@ export type BrowserStepInput = {
   /** RAG candidates scoped to this authenticated user. */
   savedAnswerCandidates?: SavedAnswerCandidate[];
   browserSessionId?: string;
+  /** The durable Workflow acquired this session immediately before this step. */
+  initializeBrowserSession?: boolean;
   advance?: boolean;
   submitApproved?: boolean;
   approvalToken?: string;
@@ -845,7 +849,9 @@ export function waitingFieldFor(
     (field.descriptor.required && uncertain);
   if (!shouldPause) return null;
 
-  const reason = fillFailed
+  const hasLargeOptionSet =
+    (field.descriptor.options?.length || 0) > MAX_APPLICATION_RESULT_OPTIONS;
+  const baseReason = fillFailed
     ? "The required field could not be filled automatically."
     : field.mapping.sensitive
       ? "This sensitive answer requires user confirmation."
@@ -857,12 +863,19 @@ export function waitingFieldFor(
   return {
     fieldId: field.descriptor.fieldId,
     label: fieldLabel(field.descriptor),
-    reason,
+    reason: hasLargeOptionSet
+      ? `${baseReason} Type the option label shown by the application.`
+      : baseReason,
     canonicalKey: field.mapping.canonicalKey,
     sensitive: field.mapping.sensitive,
     question: applicationQuestionText(field.descriptor).slice(0, 1000),
-    inputType: waitingInputType(field.descriptor),
-    options: field.descriptor.options,
+    // Rendering thousands of school/location options can exceed the durable
+    // Workflow result limit. A typed label is matched against the full live
+    // descriptor on the next browser pass.
+    inputType: hasLargeOptionSet ? "text" : waitingInputType(field.descriptor),
+    options: hasLargeOptionSet
+      ? undefined
+      : field.descriptor.options?.slice(0, MAX_APPLICATION_RESULT_OPTIONS),
     required: field.descriptor.required
   };
 }
@@ -1533,8 +1546,29 @@ export function detectSubmissionOutcome(signals: {
   return { submissionOutcome: "unknown" as const };
 }
 
-async function launchOrConnect(env: Env, sessionId?: string) {
-  const { acquire, chromium, endpointURLString } = await browserRuntime();
+/**
+ * Acquire without attaching so the caller can durably persist the capability
+ * before any navigation, parsing, or model work can fail.
+ */
+export async function acquireApplicationBrowserSession(env: Env) {
+  const { acquire } = await browserRuntime();
+  const acquired = await acquire(env.BROWSER, { keep_alive: 600_000 });
+  return acquired.sessionId;
+}
+
+async function launchOrConnect(
+  env: Env,
+  sessionId: string | undefined,
+  initializeSession = false
+) {
+  if (!sessionId) {
+    throw new ApiError(
+      "APPLICATION_ERROR",
+      "The application Browser Run session was not acquired before processing.",
+      503
+    );
+  }
+  const { chromium, endpointURLString } = await browserRuntime();
   const connectPersistent = (existingSessionId: string) => {
     const endpoint = new URL(
       endpointURLString(env.BROWSER, { sessionId: existingSessionId })
@@ -1546,28 +1580,21 @@ async function launchOrConnect(env: Env, sessionId?: string) {
     endpoint.searchParams.set("browser_session", existingSessionId);
     return chromium.connectOverCDP(endpoint.toString());
   };
-  if (sessionId) {
-    try {
-      return {
-        browser: await connectPersistent(sessionId),
-        connectedExisting: true
-      };
-    } catch (error) {
-      throw new ApiError(
-        "APPLICATION_ERROR",
-        `The Browser Run session expired or could not be reconnected. Retry to start a new browser session. (${error instanceof Error ? error.message : "connection failed"})`,
-        409
-      );
-    }
+  try {
+    return {
+      browser: await connectPersistent(sessionId),
+      // A newly acquired session has only an empty default page. Replaying the
+      // initialization step is safe: activePage() selects the expected page
+      // when present and otherwise opens one before goto().
+      connectedExisting: !initializeSession
+    };
+  } catch (error) {
+    throw new ApiError(
+      "APPLICATION_ERROR",
+      `The Browser Run session expired or could not be reconnected. Retry to start a new browser session. (${error instanceof Error ? error.message : "connection failed"})`,
+      409
+    );
   }
-  // Acquire first, then attach through persistent CDP. Plain connect() plus
-  // browser.newContext() creates an incognito context with disposeOnDetach,
-  // which loses the page as soon as this Workflow step disconnects.
-  const acquired = await acquire(env.BROWSER, { keep_alive: 600_000 });
-  return {
-    browser: await connectPersistent(acquired.sessionId),
-    connectedExisting: false
-  };
 }
 
 /** Terminal-only cleanup. Never call this while a Workflow may resume. */
@@ -1576,14 +1603,24 @@ export async function releaseApplicationBrowserSession(
   sessionId: string | undefined
 ) {
   if (!sessionId) return false;
-  const { connect } = await browserRuntime();
+  const { connect, sessions } = await browserRuntime();
+  let browser: Awaited<ReturnType<typeof connect>> | undefined;
   try {
-    const browser = await connect(env.BROWSER, { sessionId });
-    await browser.close();
+    browser = await connect(env.BROWSER, { sessionId });
+    const cdp = await browser.newBrowserCDPSession();
+    await cdp.send("Browser.close");
     return true;
-  } catch {
-    // Session expiry is equivalent to successful terminal cleanup.
-    return false;
+  } catch (closeError) {
+    // Browser.close may tear down the transport before its command response is
+    // delivered. The provider's active-session list is the source of truth:
+    // absent means closed/already expired; present means cleanup must retry.
+    const active = await sessions(env.BROWSER);
+    if (!active.some((session) => session.sessionId === sessionId)) return true;
+    throw closeError;
+  } finally {
+    // connect().close() only disconnects this Worker; Browser.close above is
+    // what actually terminates the remote Browser Run.
+    await browser?.close().catch(() => undefined);
   }
 }
 
@@ -1593,7 +1630,8 @@ export async function processApplicationPage(
 ): Promise<ApplicationPageResult & { browserSessionId: string }> {
   const { browser, connectedExisting } = await launchOrConnect(
     env,
-    input.browserSessionId
+    input.browserSessionId,
+    input.initializeBrowserSession
   );
   try {
     const target = validatedApplicationTarget(input);
@@ -1965,6 +2003,20 @@ export async function processApplicationPage(
       });
     }
 
+    const resultFields = fields.map((field) => ({
+      ...field,
+      descriptor: {
+        ...field.descriptor,
+        options: field.descriptor.options?.slice(
+          0,
+          MAX_APPLICATION_RESULT_OPTIONS
+        ),
+        optionDetails: field.descriptor.optionDetails?.slice(
+          0,
+          MAX_APPLICATION_RESULT_OPTIONS
+        )
+      }
+    }));
     return {
       ats,
       url: page.url(),
@@ -1972,7 +2024,7 @@ export async function processApplicationPage(
       title: await page.title(),
       pageIndex: input.pageIndex,
       fingerprint: currentFingerprint,
-      fields,
+      fields: resultFields,
       filled,
       errors,
       operations,

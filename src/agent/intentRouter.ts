@@ -1,4 +1,5 @@
 import { parseJobPostingUrl } from "../jobs/postingResolver";
+import { extractTimeZone } from "./time";
 
 export const AGENT_TOOL_NAMES = [
   "searchJobs",
@@ -13,6 +14,8 @@ export const AGENT_TOOL_NAMES = [
   "cancelApplicationDraft",
   "listGmailInbox",
   "sendGmailEmail",
+  "scheduleGmailEmail",
+  "setDefaultTimeZone",
   "listTodayCalendarEvents",
   "listCalendarEventsByDate",
   "checkCalendarAvailability",
@@ -114,10 +117,21 @@ export function selectActiveTools(message: string): AgentToolName[] {
     selected.add("getResumeProfile");
     selected.add("saveResumeProfile");
   }
-  if (/\b(inbox|email|emails|gmail|mail)\b/.test(text)) {
+  if (
+    /\b(inbox|email|emails|gmail|mail)\b/.test(text) ||
+    /(?:邮件|电邮|收件箱|邮箱)/u.test(message)
+  ) {
     selected.add("listGmailInbox");
     selected.add("sendGmailEmail");
+    selected.add("scheduleGmailEmail");
     selected.add("searchGoogleContacts");
+  }
+  if (
+    extractTimeZone(message) ||
+    /\b(time\s*zone|timezone|tz)\b/.test(text) ||
+    /时区/u.test(message)
+  ) {
+    selected.add("setDefaultTimeZone");
   }
   if (
     /\b(today|tomorrow|schedule|calendar|meeting|event|class|appointment|book|arrange)\b/.test(

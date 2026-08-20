@@ -571,6 +571,39 @@ describe("application browser safety", () => {
     );
   });
 
+  it("uses typed HITL input instead of serializing a huge native option list", () => {
+    const options = Array.from(
+      { length: 3_000 },
+      (_, index) => `University ${index}`
+    );
+    const field = {
+      descriptor: {
+        fieldId: "field-school",
+        tag: "select",
+        controlKind: "native_select",
+        label: "School",
+        required: true,
+        options,
+        locatorHint: "#school"
+      },
+      mapping: {
+        fieldId: "field-school",
+        canonicalKey: "education.school",
+        confidence: 0.95,
+        requiresUser: true,
+        sensitive: false,
+        valueSource: "missing",
+        evidence: []
+      }
+    } satisfies ResolvedField;
+
+    expect(waitingFieldFor(field)).toMatchObject({
+      inputType: "text",
+      options: undefined,
+      reason: expect.stringMatching(/type the option label/i)
+    });
+  });
+
   it("treats an explicit answer as trusted even for a low-confidence custom question", () => {
     const descriptor = {
       fieldId: "field-motivation",

@@ -277,4 +277,217 @@ describe("application field mapper", () => {
       expect(serialized).not.toContain(forbidden);
     }
   });
+
+  it("maps large ambiguous forms in bounded batches", async () => {
+    const requestedBatches: string[][] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const request = JSON.parse(String(init?.body)) as {
+          input: Array<{ role: string; content: string }>;
+        };
+        const payload = JSON.parse(
+          request.input.find((item) => item.role === "user")?.content || "{}"
+        ) as { fields: Array<{ fieldId: string }> };
+        requestedBatches.push(payload.fields.map((item) => item.fieldId));
+        return new Response(
+          JSON.stringify({
+            output_text: JSON.stringify({
+              mappings: payload.fields.map((item) => ({
+                fieldId: item.fieldId,
+                canonicalKey: null,
+                confidence: 0,
+                requiresUser: true,
+                sensitive: false,
+                evidence: ["No matching profile key"]
+              }))
+            })
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      })
+    );
+
+    const descriptors = Array.from({ length: 25 }, (_, index) =>
+      field({
+        fieldId: `custom-${index}`,
+        label: `Unclassified question ${index}`,
+        locatorHint: `#custom-${index}`
+      })
+    );
+    const mappings = await mapFormFields(
+      { OPENAI_API_KEY: "test-key" } as Env,
+      descriptors
+    );
+
+    expect(requestedBatches).toHaveLength(3);
+    expect(requestedBatches.every((batch) => batch.length <= 12)).toBe(true);
+    expect(requestedBatches.flat()).toEqual(
+      descriptors.map((descriptor) => descriptor.fieldId)
+    );
+    expect(mappings).toHaveLength(descriptors.length);
+    expect(mappings.every((mapping) => mapping.requiresUser)).toBe(true);
+  });
+
+  it("retries an output-token-limited batch as smaller batches", async () => {
+    let callCount = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        callCount += 1;
+        if (callCount === 1) {
+          return new Response(
+            JSON.stringify({
+              status: "incomplete",
+              incomplete_details: { reason: "max_output_tokens" }
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+
+        const request = JSON.parse(String(init?.body)) as {
+          input: Array<{ role: string; content: string }>;
+        };
+        const payload = JSON.parse(
+          request.input.find((item) => item.role === "user")?.content || "{}"
+        ) as { fields: Array<{ fieldId: string }> };
+        return new Response(
+          JSON.stringify({
+            output_text: JSON.stringify({
+              mappings: payload.fields.map((item) => ({
+                fieldId: item.fieldId,
+                canonicalKey: null,
+                confidence: 0,
+                requiresUser: true,
+                sensitive: false,
+                evidence: ["Mapped after splitting the batch"]
+              }))
+            })
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      })
+    );
+
+    const mappings = await mapFormFields(
+      { OPENAI_API_KEY: "test-key" } as Env,
+      [
+        field({ fieldId: "custom-a", label: "Unclassified prompt A" }),
+        field({ fieldId: "custom-b", label: "Unclassified prompt B" })
+      ]
+    );
+
+    expect(callCount).toBe(3);
+    expect(mappings).toHaveLength(2);
+    expect(mappings.map((mapping) => mapping.evidence[0])).toEqual([
+      "Mapped after splitting the batch",
+      "Mapped after splitting the batch"
+    ]);
+  });
+
+  it("safely falls back for network and malformed JSON failures", async () => {
+    const descriptors = [
+      field({ fieldId: "custom-a", label: "Unclassified prompt A" }),
+      field({ fieldId: "custom-b", label: "Unclassified prompt B" })
+    ];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        throw new Error("network unavailable");
+      })
+    );
+    await expect(
+      mapFormFields({ OPENAI_API_KEY: "test-key" } as Env, descriptors)
+    ).resolves.toEqual([
+      expect.objectContaining({
+        fieldId: "custom-a",
+        canonicalKey: null,
+        requiresUser: true,
+        valueSource: "missing"
+      }),
+      expect.objectContaining({
+        fieldId: "custom-b",
+        canonicalKey: null,
+        requiresUser: true,
+        valueSource: "missing"
+      })
+    ]);
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(JSON.stringify({ output_text: '{"mappings":[' }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" }
+          })
+      )
+    );
+    const malformedMappings = await mapFormFields(
+      { OPENAI_API_KEY: "test-key" } as Env,
+      descriptors
+    );
+    expect(malformedMappings).toHaveLength(descriptors.length);
+    expect(
+      malformedMappings.every(
+        (mapping) =>
+          mapping.canonicalKey === null &&
+          mapping.requiresUser &&
+          mapping.evidence[0] === "No safe mapping"
+      )
+    ).toBe(true);
+  });
+
+  it("bounds large option lists sent to the mapping model", async () => {
+    let llmFields: Array<Record<string, unknown>> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const request = JSON.parse(String(init?.body)) as {
+          input: Array<{ role: string; content: string }>;
+        };
+        const payload = JSON.parse(
+          request.input.find((item) => item.role === "user")?.content || "{}"
+        ) as { fields: Array<Record<string, unknown>> };
+        llmFields = payload.fields;
+        return new Response(
+          JSON.stringify({
+            output_text: JSON.stringify({
+              mappings: [
+                {
+                  fieldId: "large-selector",
+                  canonicalKey: null,
+                  confidence: 0,
+                  requiresUser: true,
+                  sensitive: false,
+                  evidence: ["No matching profile key"]
+                }
+              ]
+            })
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      })
+    );
+
+    const options = Array.from(
+      { length: 200 },
+      (_, index) => `Option ${index}`
+    );
+    await mapFormFields({ OPENAI_API_KEY: "test-key" } as Env, [
+      field({
+        fieldId: "large-selector",
+        label: "Unclassified selection",
+        options,
+        optionDetails: options.map((label, index) => ({
+          label,
+          value: String(index)
+        }))
+      })
+    ]);
+
+    expect(llmFields[0].options).toHaveLength(50);
+    expect(llmFields[0].optionDetails).toHaveLength(50);
+  });
 });

@@ -3,7 +3,8 @@ import { z } from "zod";
 import { listInboxMessages, sendGmailMessage } from "../../google/gmail";
 import { ApiError } from "../../utils/api";
 import { safeToolExecution } from "../toolErrors";
-import type { AgentToolContext } from "../types";
+import { timeZoneSchema } from "../time";
+import { toolFailure, type AgentToolContext } from "../types";
 
 export const listGmailInboxToolSchema = z
   .object({
@@ -16,6 +17,18 @@ export const sendGmailEmailToolSchema = z
     to: z.email().trim().max(254).describe("Verified recipient email address."),
     subject: z.string().trim().min(1).max(200),
     body: z.string().trim().min(1).max(20_000)
+  })
+  .strict();
+
+export const scheduleGmailEmailToolSchema = sendGmailEmailToolSchema
+  .extend({
+    scheduledAt: z
+      .string()
+      .datetime({ offset: true })
+      .describe("RFC3339 date-time with an explicit UTC offset."),
+    timeZone: timeZoneSchema.describe(
+      "IANA time zone used to interpret and display the scheduled send time."
+    )
   })
   .strict();
 
@@ -84,6 +97,48 @@ export function createGmailTools(context: AgentToolContext) {
             ),
           "Gmail did not send the message. It is safe to review the action and try again."
         )
+    }),
+
+    scheduleGmailEmail: tool({
+      description:
+        "Schedule one plain-text Gmail message for later delivery. Use this only when recipient, subject, complete body, an RFC3339 scheduledAt timestamp with an explicit offset, and an IANA timeZone are known. This starts a durable workflow and changes future external state, so it always requires the approval preview. For an immediate send, use sendGmailEmail instead. Never report the message as sent; report only that it was scheduled after the approved workflow returns a schedule ID.",
+      inputSchema: scheduleGmailEmailToolSchema,
+      needsApproval: true,
+      metadata: { sideEffect: true, confirmation: "required" },
+      onInputAvailable: ({ input, toolCallId }) => {
+        context.pendingActions.prepare(
+          toolCallId,
+          "scheduleGmailEmail",
+          input,
+          {
+            title: "Schedule email",
+            recipient: input.to,
+            subject: input.subject,
+            body: input.body,
+            scheduledAt: input.scheduledAt,
+            timeZone: input.timeZone
+          }
+        );
+      },
+      execute: async (input, { toolCallId }) => {
+        const startScheduledEmailWorkflow = context.startScheduledEmailWorkflow;
+        if (!startScheduledEmailWorkflow) {
+          return toolFailure(
+            "CONFIGURATION_ERROR",
+            "Scheduled email delivery is not configured."
+          );
+        }
+        return safeToolExecution(
+          () =>
+            context.pendingActions.executeOnce(
+              toolCallId,
+              "scheduleGmailEmail",
+              input,
+              () => startScheduledEmailWorkflow(input)
+            ),
+          "Gmail did not schedule the message. No message was sent; it is safe to review the time and try again."
+        );
+      }
     })
   };
 }

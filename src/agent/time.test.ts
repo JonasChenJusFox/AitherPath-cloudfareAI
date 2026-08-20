@@ -25,6 +25,11 @@ describe("time-zone date handling", () => {
     expect(extractTimeZone("my preferred time zone is America/New_York")).toBe(
       "America/New_York"
     );
+    expect(extractTimeZone("send this at 09:00 UTC")).toBe("UTC");
+    expect(extractTimeZone("use Etc/GMT+5 for this message")).toBe("Etc/GMT+5");
+    expect(
+      extractTimeZone("use America/Argentina/Buenos_Aires for this message")
+    ).toBe("America/Argentina/Buenos_Aires");
     expect(extractTimeZone("I am in New York")).toBe(null);
   });
 });

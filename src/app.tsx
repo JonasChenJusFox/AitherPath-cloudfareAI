@@ -372,6 +372,18 @@ function getConfirmationPreview(
       ["Body", values.body]
     ];
   }
+  if (toolName === "scheduleGmailEmail") {
+    return [
+      ["Recipient", values.to],
+      ["Subject", values.subject],
+      ["Body", values.body],
+      ["Scheduled for", values.scheduledAt],
+      ["Time zone", values.timeZone]
+    ];
+  }
+  if (toolName === "setDefaultTimeZone") {
+    return [["Time zone", values.timeZone]];
+  }
   if (toolName === "createCalendarEvent") {
     return [
       ["Event", values.summary],
@@ -394,11 +406,19 @@ function getConfirmationPreview(
 
 function getApprovalActionLabel(toolName: string) {
   if (toolName === "sendGmailEmail") return "email";
+  if (toolName === "scheduleGmailEmail") return "scheduled email";
+  if (toolName === "setDefaultTimeZone") return "default time zone";
   if (toolName === "createCalendarEvent") return "calendar event";
   if (toolName === "approveApplicationSubmission") {
     return "application submission";
   }
   return "external action";
+}
+
+function getApprovalButtonLabels(toolName: string) {
+  return toolName === "setDefaultTimeZone"
+    ? { approve: "Set as default", decline: "Use only this time" }
+    : { approve: "Confirm action", decline: "Cancel" };
 }
 
 function rawToolResult(output: unknown) {
@@ -545,6 +565,7 @@ function ToolPartView({
 }) {
   if (!isToolUIPart(part)) return null;
   const toolName = getToolName(part);
+  const approvalLabels = getApprovalButtonLabels(toolName);
 
   if (part.state === "approval-requested") {
     return (
@@ -577,7 +598,7 @@ function ToolPartView({
               className="rounded-lg bg-kumo-brand px-3 py-2 text-sm font-medium text-white disabled:opacity-50"
               aria-label={`Confirm ${toolName}`}
             >
-              Confirm action
+              {approvalLabels.approve}
             </button>
             <button
               type="button"
@@ -586,7 +607,7 @@ function ToolPartView({
               className="rounded-lg border border-kumo-line px-3 py-2 text-sm font-medium text-kumo-default disabled:opacity-50"
               aria-label={`Cancel ${toolName}`}
             >
-              Cancel
+              {approvalLabels.decline}
             </button>
           </div>
         </Surface>
@@ -599,9 +620,13 @@ function ToolPartView({
       <div className="flex justify-start">
         <Surface className="max-w-[85%] px-4 py-2.5 rounded-xl ring ring-kumo-line">
           <Text size="sm" variant="secondary">
-            {part.approval.approved
-              ? "Action approved. Executing once…"
-              : "Action cancelled. No external change was made."}
+            {toolName === "setDefaultTimeZone"
+              ? part.approval.approved
+                ? "Default time zone approved. Saving it once…"
+                : "Using this time zone only for the current request. The saved default was not changed."
+              : part.approval.approved
+                ? "Action approved. Executing once…"
+                : "Action cancelled. No external change was made."}
           </Text>
         </Surface>
       </div>
@@ -613,7 +638,9 @@ function ToolPartView({
       <div className="flex justify-start">
         <Surface className="max-w-[85%] px-4 py-2.5 rounded-xl ring ring-kumo-line">
           <Text size="sm" variant="secondary">
-            Action cancelled. No external change was made.
+            {toolName === "setDefaultTimeZone"
+              ? "Using this time zone only for the current request. The saved default was not changed."
+              : "Action cancelled. No external change was made."}
           </Text>
         </Surface>
       </div>

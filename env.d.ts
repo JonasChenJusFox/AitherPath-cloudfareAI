@@ -27,6 +27,7 @@ interface __BaseEnv_Env {
 	ChatDirectory: DurableObjectNamespace<import("./src/chat/accountChats").ChatDirectory>;
 	SCHEDULE_MEETING_WORKFLOW: Workflow<Parameters<import("./src/server").ScheduleMeetingWorkflow['run']>[0]['payload']>;
 	FORM_FILL_WORKFLOW: Workflow<Parameters<import("./src/server").FormFillWorkflow['run']>[0]['payload']>;
+	SCHEDULED_EMAIL_WORKFLOW: Workflow<Parameters<import("./src/workflows/scheduledEmail").ScheduledEmailWorkflow['run']>[0]['payload']>;
 }
 declare namespace Cloudflare {
 	interface GlobalProps {

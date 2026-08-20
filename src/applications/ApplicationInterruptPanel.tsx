@@ -33,6 +33,15 @@ type ApplicationPage = {
   waitingFields?: WaitingField[];
 };
 
+type RetryErrorCategory =
+  | "capacity"
+  | "session"
+  | "timeout"
+  | "resource"
+  | "form"
+  | "navigation"
+  | "unknown";
+
 type ApplicationInterrupt = {
   interruptId: string;
   kind?: string;
@@ -44,6 +53,12 @@ type ApplicationInterrupt = {
     label?: string;
     question?: string;
     reason?: string;
+    pageIndex?: number;
+    phase?: "observe_and_fill" | "next_click" | "add_repeat";
+    mayHaveActed?: boolean;
+    retryAttempt?: number;
+    errorCode?: string;
+    errorCategory?: RetryErrorCategory;
   };
 };
 
@@ -137,19 +152,54 @@ function interruptBody(application: ApplicationDetail) {
   return { interruptId };
 }
 
+export function retryGuidance(
+  payload: ApplicationInterrupt["payload"]
+): string {
+  switch (payload?.errorCategory) {
+    case "capacity":
+      return "Browser Run capacity is temporarily unavailable. Wait for active runs to close, then retry once; repeated clicks will not help while capacity is exhausted.";
+    case "session":
+      return "The checkpoint browser session is no longer usable. Retry will safely open a replacement and re-inspect the saved draft.";
+    case "timeout":
+      return "The site or browser step timed out. Wait a moment, then retry this checkpoint once.";
+    case "resource":
+      return "This form hit a processing limit. Retry once; if the same checkpoint returns, stop the task instead of creating a retry loop.";
+    case "form":
+      return "The form could not be interpreted safely. Retry once; if this checkpoint returns, complete this application manually or retry after form support is updated.";
+    case "navigation":
+      return "The application page did not load reliably. Verify that the job link opens in a normal tab, then retry this checkpoint once.";
+    default:
+      return "Retry will reuse the checkpoint browser session when possible. Only an unavailable session is safely replaced and reopened from the saved draft.";
+  }
+}
+
 export function ApplicationInterruptPanel({ enabled }: { enabled: boolean }) {
   const [applications, setApplications] = useState<ApplicationDetail[]>([]);
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [collapsed, setCollapsed] = useState(false);
+  const [retryRequestedFor, setRetryRequestedFor] = useState<string | null>(
+    null
+  );
 
   const refresh = useCallback(async () => {
     if (!enabled) return;
     try {
-      const data = await requestData<{ applications?: ApplicationDetail[] }>(
-        "/api/applications"
-      );
+      let data: { applications?: ApplicationDetail[] };
+      try {
+        data = await requestData<{ applications?: ApplicationDetail[] }>(
+          "/api/applications"
+        );
+      } catch {
+        // A hibernated Durable Object can briefly fail its first wake-up
+        // request. GET is side-effect free, so retry it once instead of
+        // surfacing a transient provider error as a broken HITL task.
+        await new Promise((resolve) => window.setTimeout(resolve, 350));
+        data = await requestData<{ applications?: ApplicationDetail[] }>(
+          "/api/applications"
+        );
+      }
       setApplications(data.applications || []);
       setError(null);
     } catch (refreshError) {
@@ -185,6 +235,7 @@ export function ApplicationInterruptPanel({ enabled }: { enabled: boolean }) {
 
   useEffect(() => {
     setAnswers({});
+    setRetryRequestedFor(null);
   }, [answerKey]);
 
   const postAction = useCallback(
@@ -193,6 +244,7 @@ export function ApplicationInterruptPanel({ enabled }: { enabled: boolean }) {
       setBusyAction(action);
       setError(null);
       try {
+        const currentInterruptId = application.interrupt?.interruptId;
         const needsInterrupt = [
           "answers",
           "approve",
@@ -209,6 +261,11 @@ export function ApplicationInterruptPanel({ enabled }: { enabled: boolean }) {
             })
           }
         );
+        if (action === "retry" && currentInterruptId) {
+          // One accepted request per opaque checkpoint capability. A new
+          // checkpoint gets a new ID and the answerKey effect unlocks it.
+          setRetryRequestedFor(currentInterruptId);
+        }
         await refresh();
       } catch (actionError) {
         setError(
@@ -444,18 +501,27 @@ export function ApplicationInterruptPanel({ enabled }: { enabled: boolean }) {
 
               {status === "waiting_for_retry" && (
                 <div className="application-takeover-actions">
-                  <p>
-                    The task is safely paused. Retry will resume the existing
-                    browser when possible, or reopen the draft if its session
-                    expired.
-                  </p>
+                  <p>{retryGuidance(application.interrupt?.payload)}</p>
+                  <small className="application-safety-note">
+                    {application.interrupt?.payload?.retryAttempt
+                      ? `Retry checkpoint #${application.interrupt.payload.retryAttempt}`
+                      : "Current retry checkpoint"}
+                    {application.interrupt?.payload?.errorCode
+                      ? ` · Diagnostic: ${application.interrupt.payload.errorCode}`
+                      : ""}
+                  </small>
                   <button
                     type="button"
                     className="application-primary-action"
                     onClick={() => void postAction("retry")}
-                    disabled={busyAction !== null}
+                    disabled={
+                      busyAction !== null ||
+                      retryRequestedFor === application.interrupt?.interruptId
+                    }
                   >
-                    Retry step
+                    {retryRequestedFor === application.interrupt?.interruptId
+                      ? "Retry requested…"
+                      : "Retry step"}
                   </button>
                 </div>
               )}

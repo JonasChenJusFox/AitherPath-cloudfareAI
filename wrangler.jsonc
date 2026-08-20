@@ -41,6 +41,11 @@
       "name": "form-fill-workflow",
       "binding": "FORM_FILL_WORKFLOW",
       "class_name": "FormFillWorkflow"
+    },
+    {
+      "name": "scheduled-email-workflow",
+      "binding": "SCHEDULED_EMAIL_WORKFLOW",
+      "class_name": "ScheduledEmailWorkflow"
     }
   ],
   "assets": {

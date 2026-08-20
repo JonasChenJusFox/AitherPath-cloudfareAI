@@ -22,9 +22,14 @@ export const timeZoneSchema = z
  * not inferred because they can be ambiguous.
  */
 export function extractTimeZone(text: string) {
-  const match = text.match(/\b([A-Za-z]+\/[A-Za-z_+-]+)\b/);
-  const candidate = match?.[1];
-  return candidate && isValidTimeZone(candidate) ? candidate : null;
+  const candidates = text.matchAll(
+    /(?<![A-Za-z0-9._+-])((?:UTC|GMT)|[A-Za-z][A-Za-z0-9._+-]*(?:\/[A-Za-z0-9._+-]+)+)(?![A-Za-z0-9._+/-])/gu
+  );
+  for (const match of candidates) {
+    const candidate = match[1];
+    if (candidate && isValidTimeZone(candidate)) return candidate;
+  }
+  return null;
 }
 
 export function getDateInTimeZone(now: Date, timeZone: string) {

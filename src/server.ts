@@ -53,8 +53,13 @@ import {
   type PendingActionStatus,
   type PendingActionToolName
 } from "./agent/pendingActions";
-import type { MemoryEntry } from "./agent/types";
+import type {
+  MemoryEntry,
+  ScheduledGmailEmailInput,
+  ScheduledGmailEmailResult
+} from "./agent/types";
 import { extractTimeZone } from "./agent/time";
+import { validateScheduledEmailRequest } from "./agent/scheduledEmail";
 import { indexMemory, retrieveRelevantMemories } from "./agent/memoryRag";
 import { indexResumeProfile } from "./resume/rag";
 import type { ResumeProfile } from "./resume/types";
@@ -65,6 +70,7 @@ import {
   serializeSavedAnswerMemory
 } from "./applications/savedAnswers";
 import {
+  acquireApplicationBrowserSession,
   processApplicationPage,
   releaseApplicationBrowserSession
 } from "./applications/browser";
@@ -97,6 +103,10 @@ import {
   type ResolvedJobPosting
 } from "./jobs/postingResolver";
 import { renderApplicationDemoPage } from "./applications/demoPage";
+import {
+  APPLICATION_WAIT_EXPIRED_MESSAGE,
+  APPLICATION_WAIT_EXPIRY_MS
+} from "./applications/expiry";
 import {
   normalizeFileData,
   parseResumeText,
@@ -146,6 +156,48 @@ const profileMemoryExtractionSchema = z.object({
 });
 
 type ProfileMemoryExtraction = z.infer<typeof profileMemoryExtractionSchema>;
+
+const scheduledEmailPayloadSchema = z
+  .object({
+    to: z.email().trim().max(254),
+    subject: z
+      .string()
+      .trim()
+      .min(1)
+      .max(200)
+      .refine((value) => !/[\r\n]/u.test(value), {
+        message: "Email subject must not contain line breaks."
+      }),
+    body: z.string().trim().min(1).max(20_000)
+  })
+  .strict();
+
+type ScheduledEmailPayload = z.infer<typeof scheduledEmailPayloadSchema>;
+
+type ScheduledEmailStatus =
+  | "scheduled"
+  | "sending"
+  | "sent"
+  | "failed"
+  | "delivery_unknown"
+  | "cancelled";
+
+type ScheduledEmailRow = {
+  schedule_id: string;
+  workflow_id: string | null;
+  encrypted_payload: string;
+  content_hash: string;
+  send_at_utc: number;
+  scheduled_at: string;
+  time_zone: string;
+  status: ScheduledEmailStatus;
+  message_id: string | null;
+  thread_id: string | null;
+  error_code: string | null;
+  approved_at: number;
+  created_at: number;
+  updated_at: number;
+};
 
 const APPLICATION_PROFILE_MEMORY_KEYS: Partial<
   Record<CanonicalProfileKey, string>
@@ -229,7 +281,7 @@ const AUTOMATIC_EXACT_PROFILE_KEYS = new Set([
 function isAllowedAutomaticProfileKey(key: string) {
   const normalized = key.toLowerCase();
   return (
-    /^(?:profile:(?:name|email|location|timezone)|profile:(?:preference|goal):[a-z0-9_-]{1,50})$/i.test(
+    /^(?:profile:(?:name|email|location)|profile:(?:preference|goal):[a-z0-9_-]{1,50})$/i.test(
       normalized
     ) || AUTOMATIC_EXACT_PROFILE_KEYS.has(normalized)
   );
@@ -265,15 +317,12 @@ async function deriveOAuthKey(secret: string) {
 
 function preferredTimeZoneFromMemory(memories: MemoryEntry[]) {
   for (const memory of memories) {
-    if (/time.?zone|timezone|tz/i.test(memory.key)) {
-      const direct = extractTimeZone(memory.value);
-      if (direct) return direct;
-    }
-
-    if (/preferred|profile|time.?zone|timezone/i.test(memory.value)) {
-      const fromSummary = extractTimeZone(memory.value);
-      if (fromSummary) return fromSummary;
-    }
+    // Only the dedicated, explicitly approved profile field is a default.
+    // A time zone mentioned in a summary is valid for that request, but must
+    // not silently become a permanent preference.
+    if (memory.key.toLowerCase() !== "profile:timezone") continue;
+    const direct = extractTimeZone(memory.value);
+    if (direct) return direct;
   }
 
   return null;
@@ -415,6 +464,25 @@ export class ChatAgent extends AIChatAgent<Env> {
         workflow_name TEXT NOT NULL,
         workflow_id TEXT NOT NULL,
         created_at INTEGER NOT NULL
+      )
+    `;
+
+    this.sql`
+      CREATE TABLE IF NOT EXISTS scheduled_email_jobs (
+        schedule_id TEXT PRIMARY KEY,
+        workflow_id TEXT,
+        encrypted_payload TEXT NOT NULL,
+        content_hash TEXT NOT NULL,
+        send_at_utc INTEGER NOT NULL,
+        scheduled_at TEXT NOT NULL,
+        time_zone TEXT NOT NULL,
+        status TEXT NOT NULL,
+        message_id TEXT,
+        thread_id TEXT,
+        error_code TEXT,
+        approved_at INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
       )
     `;
 
@@ -733,7 +801,55 @@ export class ChatAgent extends AIChatAgent<Env> {
       : null;
   }
 
+  /**
+   * Reconcile checkpoints whose Workflow timeout callback did not get a
+   * chance to persist its terminal state (for example during a Worker
+   * restart). Browser Run cannot safely be resumed after this window, so a
+   * stale row must never remain actionable in the HITL panel.
+   */
+  private expireStaleApplicationWaits(now = Date.now()) {
+    this.ensureWeek3Tables();
+    const cutoff = now - APPLICATION_WAIT_EXPIRY_MS;
+    const expired = this.sql<{
+      run_id: string;
+      browser_session_id: string | null;
+    }>`
+      UPDATE application_runs
+      SET status = ${"blocked"},
+          approval_token = ${null},
+          approval_interrupt_id = ${null},
+          approval_used = ${1},
+          message = ${APPLICATION_WAIT_EXPIRED_MESSAGE},
+          updated_at = ${now}
+      WHERE status IN (
+        ${"waiting_for_answer"},
+        ${"waiting_for_takeover"},
+        ${"waiting_for_retry"},
+        ${"waiting_for_approval"}
+      )
+        AND updated_at <= ${cutoff}
+      RETURNING run_id, browser_session_id
+    `;
+    for (const row of expired) {
+      this.recordApplicationEvent(row.run_id, "workflow:wait-expired", {
+        reason: "human_input_timeout"
+      });
+      if (row.browser_session_id) {
+        // Keep the capability in SQLite until remote Browser.close succeeds or
+        // the provider confirms that it has already expired. The async cleanup
+        // uses CAS, so it cannot clear a later replacement session.
+        this.ctx.waitUntil(
+          this.workflowReleaseApplicationBrowserSession(
+            row.run_id,
+            row.browser_session_id
+          ).catch(() => undefined)
+        );
+      }
+    }
+  }
+
   private applicationDetail(runId: string) {
+    this.expireStaleApplicationWaits();
     const run = this.applicationRow(runId);
     if (!run) return null;
     const pages = this.sql<{ result_json: string }>`
@@ -920,6 +1036,29 @@ export class ChatAgent extends AIChatAgent<Env> {
       };
     }
     if (kind === "retry") {
+      // Derive category from a strict code allowlist. This method runs both
+      // before persistence and before API serialization, so legacy or forged
+      // payloads can never surface raw provider diagnostics.
+      const retryErrorCategories = {
+        browser_capacity_exhausted: "capacity",
+        browser_session_unavailable: "session",
+        browser_step_timed_out: "timeout",
+        workflow_resource_limit: "resource",
+        form_mapping_failed: "form",
+        page_navigation_failed: "navigation",
+        browser_step_failed: "unknown"
+      } as const;
+      const requestedErrorCode =
+        typeof payload.errorCode === "string" ? payload.errorCode : "";
+      const errorCode = Object.hasOwn(retryErrorCategories, requestedErrorCode)
+        ? (requestedErrorCode as keyof typeof retryErrorCategories)
+        : "browser_step_failed";
+      const retryAttempt =
+        typeof payload.retryAttempt === "number" &&
+        Number.isSafeInteger(payload.retryAttempt) &&
+        payload.retryAttempt > 0
+          ? Math.min(payload.retryAttempt, 1_000)
+          : undefined;
       return {
         pageIndex,
         phase:
@@ -928,7 +1067,10 @@ export class ChatAgent extends AIChatAgent<Env> {
           payload.phase === "add_repeat"
             ? payload.phase
             : undefined,
-        mayHaveActed: payload.mayHaveActed === true
+        mayHaveActed: payload.mayHaveActed === true,
+        retryAttempt,
+        errorCode,
+        errorCategory: retryErrorCategories[errorCode]
       };
     }
     if (kind === "final_approval") {
@@ -953,6 +1095,7 @@ export class ChatAgent extends AIChatAgent<Env> {
   }
 
   private applicationList() {
+    this.expireStaleApplicationWaits();
     this.ensureWeek3Tables();
     const terminalStatuses: ApplicationStatus[] = [
       "ready_for_review",
@@ -1006,6 +1149,7 @@ export class ChatAgent extends AIChatAgent<Env> {
     workflowId: string;
     current: NonNullable<ReturnType<ChatAgent["latestApplicationInterrupt"]>>;
   } {
+    this.expireStaleApplicationWaits();
     const run = this.applicationRow(runId);
     if (!run?.workflowId) {
       throw new ApiError(
@@ -2559,6 +2703,82 @@ export class ChatAgent extends AIChatAgent<Env> {
     }
   }
 
+  private scheduledEmailRow(scheduleId: string) {
+    this.ensureWeek3Tables();
+    return this.sql<ScheduledEmailRow>`
+      SELECT schedule_id, workflow_id, encrypted_payload, content_hash,
+        send_at_utc, scheduled_at, time_zone, status, message_id, thread_id,
+        error_code, approved_at, created_at, updated_at
+      FROM scheduled_email_jobs
+      WHERE schedule_id = ${scheduleId}
+      LIMIT 1
+    `[0];
+  }
+
+  private async encryptScheduledEmailPayload(payload: ScheduledEmailPayload) {
+    const secret = this.env.OAUTH_TOKEN_ENCRYPTION_KEY?.trim();
+    if (!secret) {
+      throw new ApiError(
+        "STORAGE_ERROR",
+        "Scheduled email requires encrypted credential storage.",
+        503
+      );
+    }
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const key = await deriveOAuthKey(`${secret}:scheduled-email:v1`);
+    const encrypted = await crypto.subtle.encrypt(
+      { name: "AES-GCM", iv },
+      key,
+      new TextEncoder().encode(JSON.stringify(payload))
+    );
+    return `${encodeBase64(iv)}.${encodeBase64(new Uint8Array(encrypted))}`;
+  }
+
+  private async decryptScheduledEmailPayload(encryptedPayload: string) {
+    const secret = this.env.OAUTH_TOKEN_ENCRYPTION_KEY?.trim();
+    if (!secret || encryptedPayload === "purged") {
+      throw new ApiError(
+        "STORAGE_ERROR",
+        "The scheduled email payload is unavailable.",
+        500
+      );
+    }
+    try {
+      const [ivEncoded, ciphertextEncoded] = encryptedPayload.split(".");
+      if (!ivEncoded || !ciphertextEncoded) throw new Error("Invalid payload");
+      const key = await deriveOAuthKey(`${secret}:scheduled-email:v1`);
+      const decrypted = await crypto.subtle.decrypt(
+        { name: "AES-GCM", iv: decodeBase64(ivEncoded) },
+        key,
+        decodeBase64(ciphertextEncoded)
+      );
+      return scheduledEmailPayloadSchema.parse(
+        JSON.parse(new TextDecoder().decode(decrypted))
+      );
+    } catch {
+      throw new ApiError(
+        "STORAGE_ERROR",
+        "The scheduled email payload could not be decrypted.",
+        500
+      );
+    }
+  }
+
+  private scheduledEmailResult(
+    row: Pick<
+      ScheduledEmailRow,
+      "schedule_id" | "workflow_id" | "scheduled_at" | "time_zone"
+    >
+  ): ScheduledGmailEmailResult {
+    return {
+      scheduled: true,
+      scheduleId: row.schedule_id,
+      workflowId: row.workflow_id || row.schedule_id,
+      scheduledAt: row.scheduled_at,
+      timeZone: row.time_zone
+    };
+  }
+
   private async cancelActiveWorkflowForIntentChange(text: string) {
     if (
       !/calendar|meeting|appointment|schedule|instead|actually|contact/i.test(
@@ -2682,15 +2902,15 @@ export class ChatAgent extends AIChatAgent<Env> {
           "Explicit, durable user profile facts extracted from the latest message.",
         system: `You extract durable personal profile facts from a user's latest message.
 Return only facts the user explicitly stated, not guesses or temporary task details.
-Save useful facts such as name, email, location, IANA time zone, education, job-role preferences, work preferences, work authorization, sponsorship needs, recurring goals, and answers the user clearly gives for future job applications.
+Save useful facts such as name, email, location, education, job-role preferences, work preferences, work authorization, sponsorship needs, recurring goals, and answers the user clearly gives for future job applications.
 Use only these key formats:
-- profile:name, profile:email, profile:location, profile:timezone
+- profile:name, profile:email, profile:location
 - profile:preference:<short_name>, profile:goal:<short_name>
 - profile:education:school|degree|field|start_date|end_date
 - profile:work:authorization|requires_sponsorship|salary|remote_preference|current_company|current_title|available_date
 - profile:demographics:gender|race_ethnicity|disability_status|veteran_status
 Demographic and disability values may be saved only when the user clearly and directly states their own answer. Never infer them from a name, resume, location, writing, or another fact. Do not create a diagnosis or broaden the user's wording.
-Normalize an explicitly stated time zone to an IANA identifier when possible. Do not save passwords, API keys, tokens, financial-account data, government IDs, medical records, or other secrets.
+Never extract or save a default time zone here. An explicitly supplied IANA time zone is handled by a separate user-approval action. Do not save passwords, API keys, tokens, financial-account data, government IDs, medical records, or other secrets.
 If there is no durable profile fact, return an empty memories array.`,
         prompt: cleanText,
         abortSignal: undefined
@@ -2699,24 +2919,16 @@ If there is no durable profile fact, return an empty memories array.`,
       const extracted = result.object as ProfileMemoryExtraction;
       const saved: MemoryEntry[] = [];
       for (const candidate of extracted.memories) {
+        // Default time-zone persistence is an explicit, approval-gated action.
+        // Keep this defense even though the allowlist also excludes the key so
+        // a model response can never bypass the confirmation popup.
+        if (candidate.key.toLowerCase() === "profile:timezone") continue;
         if (!isAllowedAutomaticProfileKey(candidate.key)) continue;
         if (
           /password|secret|token|api.?key|access.?token|refresh.?token|oauth|social.?security|passport|credit.?card/i.test(
             `${candidate.key} ${candidate.value}`
           )
         ) {
-          continue;
-        }
-
-        if (candidate.key === "profile:timezone") {
-          const normalizedTimeZone = extractTimeZone(candidate.value);
-          if (!normalizedTimeZone) continue;
-          saved.push(
-            await this.saveSharedMemoryValue(
-              "profile:timezone",
-              normalizedTimeZone
-            )
-          );
           continue;
         }
 
@@ -3164,14 +3376,9 @@ If there is no durable profile fact, return an empty memories array.`,
       agentModel,
       latestUserText
     );
-    const explicitTimeZone = /\b(?:time\s*zone|timezone|tz|preferred)\b/i.test(
-      latestUserText
-    )
-      ? extractTimeZone(latestUserText)
-      : null;
-    if (explicitTimeZone) {
-      await this.saveSharedMemoryValue("profile:timezone", explicitTimeZone);
-    }
+    // An explicit zone overrides the saved default for this turn, but does not
+    // become a permanent preference until setDefaultTimeZone is approved.
+    const explicitTimeZone = extractTimeZone(latestUserText);
     const timeZoneMemories = await this.listSharedMemory("profile:timezone");
     const memoryTimeZone = preferredTimeZoneFromMemory(timeZoneMemories);
     const memoryContext = await this.retrieveMemoryContext(latestUserText);
@@ -3222,6 +3429,8 @@ If there is no durable profile fact, return an empty memories array.`,
       evaluateJob: (job) => this.evaluateSharedJob(job),
       getResumeOwnerName: () => this.resumeOwnerName(),
       startMeetingWorkflow: (params) => this.startMeetingWorkflow(params),
+      startScheduledEmailWorkflow: (input) =>
+        this.startScheduledEmailWorkflow(input),
       startRecommendedApplicationWorkflow: (evaluationId) =>
         this.startSharedApplicationWorkflow("recommended", { evaluationId }),
       startDirectApplicationWorkflow: (jobUrl) =>
@@ -3250,6 +3459,7 @@ If there is no durable profile fact, return an empty memories array.`,
       system: buildSystemPrompt({
         now: new Date(),
         timeZone: memoryTimeZone,
+        explicitTimeZone,
         memoryContext,
         memorySaveInstruction
       }),
@@ -3296,6 +3506,144 @@ If there is no durable profile fact, return an empty memories array.`,
       VALUES (${"schedule-meeting"}, ${"SCHEDULE_MEETING_WORKFLOW"}, ${workflowId}, ${Date.now()})
     `;
     return workflowId;
+  }
+
+  async startScheduledEmailWorkflow(input: ScheduledGmailEmailInput) {
+    this.ensureWeek3Tables();
+
+    const parsedPayload = scheduledEmailPayloadSchema.safeParse({
+      to: input.to,
+      subject: input.subject,
+      body: input.body
+    });
+    if (!parsedPayload.success) {
+      throw new ApiError(
+        "VALIDATION_ERROR",
+        parsedPayload.error.issues[0]?.message ||
+          "The scheduled email content is invalid.",
+        400
+      );
+    }
+    const timing = validateScheduledEmailRequest(input);
+    const ownerName = this.currentMemoryOwnerName();
+    if (!ownerName.startsWith("google:")) {
+      throw new ApiError(
+        "AUTHENTICATION_REQUIRED",
+        "Log in with Google before scheduling an email.",
+        401
+      );
+    }
+
+    // A delayed Workflow cannot depend on the browser still being open. Copy
+    // the current HttpOnly refresh credential into encrypted Agent storage and
+    // verify that a server-side refresh path is available before queueing.
+    const cookieRequest = new Request("https://workinghelper.com", {
+      headers: { Cookie: this.gmailCookieHeader }
+    });
+    const cookieRefreshToken = getGoogleRefreshToken(cookieRequest);
+    if (cookieRefreshToken) {
+      await this.persistRefreshToken(cookieRefreshToken);
+    }
+    if (!(await this.getPersistedRefreshToken())) {
+      throw new ApiError(
+        "REAUTHORIZATION_REQUIRED",
+        "Google must be reconnected before an email can be scheduled.",
+        401
+      );
+    }
+    if (!(await this.getGmailAccessToken())) {
+      throw new ApiError(
+        "REAUTHORIZATION_REQUIRED",
+        "Google authorization expired. Please log in again.",
+        401
+      );
+    }
+
+    const contentHash = await sha256Hex({
+      ownerName,
+      payload: parsedPayload.data,
+      scheduledAt: timing.scheduledAt,
+      timeZone: timing.timeZone
+    });
+    const scheduleId = `scheduled_email_${contentHash.slice(0, 48)}`;
+    const workflowId = scheduleId;
+    const existing = this.scheduledEmailRow(scheduleId);
+    if (existing) {
+      if (["scheduled", "sending", "sent"].includes(existing.status)) {
+        return this.scheduledEmailResult(existing);
+      }
+      throw new ApiError(
+        "GMAIL_API_ERROR",
+        existing.status === "delivery_unknown"
+          ? "The prior delivery result is unknown, so it will not be sent again automatically."
+          : "This scheduled email could not be queued again safely.",
+        409
+      );
+    }
+
+    const now = Date.now();
+    const encryptedPayload = await this.encryptScheduledEmailPayload(
+      parsedPayload.data
+    );
+    this.sql`
+      INSERT INTO scheduled_email_jobs (
+        schedule_id, workflow_id, encrypted_payload, content_hash,
+        send_at_utc, scheduled_at, time_zone, status, message_id,
+        thread_id, error_code, approved_at, created_at, updated_at
+      ) VALUES (
+        ${scheduleId}, ${workflowId}, ${encryptedPayload}, ${contentHash},
+        ${timing.sendAtMs}, ${timing.scheduledAt}, ${timing.timeZone},
+        ${"scheduled"}, ${null}, ${null}, ${null}, ${now}, ${now}, ${now}
+      )
+    `;
+
+    try {
+      const startedWorkflowId = await this.runWorkflow(
+        "SCHEDULED_EMAIL_WORKFLOW",
+        { scheduleId, scheduledAt: timing.sendAtMs },
+        {
+          id: workflowId,
+          metadata: { scheduleId, memoryOwnerName: ownerName }
+        }
+      );
+      if (startedWorkflowId !== workflowId) {
+        throw new Error(
+          "The scheduled email workflow returned an unexpected ID."
+        );
+      }
+      this.sql`
+        INSERT OR REPLACE INTO active_workflows (
+          id, workflow_name, workflow_id, created_at
+        ) VALUES (
+          ${`scheduled-email:${scheduleId}`},
+          ${"SCHEDULED_EMAIL_WORKFLOW"}, ${workflowId}, ${now}
+        )
+      `;
+    } catch {
+      await this.terminateWorkflow(workflowId).catch(() => undefined);
+      this.sql`
+        UPDATE scheduled_email_jobs SET
+          encrypted_payload = ${"purged"},
+          status = ${"failed"},
+          error_code = ${"workflow_start_failed"},
+          updated_at = ${Date.now()}
+        WHERE schedule_id = ${scheduleId} AND status = ${"scheduled"}
+      `;
+      throw new ApiError(
+        "INTERNAL_ERROR",
+        "The scheduled email workflow could not start. No message was sent.",
+        503
+      );
+    }
+
+    return this.scheduledEmailResult(
+      this.scheduledEmailRow(scheduleId) || {
+        schedule_id: scheduleId,
+        workflow_id: workflowId,
+        scheduled_at: timing.scheduledAt,
+        time_zone: timing.timeZone
+      }
+    );
   }
 
   async workflowSearchContact(query: string) {
@@ -3361,12 +3709,180 @@ If there is no durable profile fact, return an empty memories array.`,
     return sendGmailMessage(token, input);
   }
 
+  async workflowSendScheduledEmail(input: { scheduleId: string }) {
+    this.ensureWeek3Tables();
+    const claimed = this.sql<ScheduledEmailRow>`
+      UPDATE scheduled_email_jobs SET
+        status = ${"sending"},
+        updated_at = ${Date.now()}
+      WHERE schedule_id = ${input.scheduleId} AND status = ${"scheduled"}
+      RETURNING schedule_id, workflow_id, encrypted_payload, content_hash,
+        send_at_utc, scheduled_at, time_zone, status, message_id, thread_id,
+        error_code, approved_at, created_at, updated_at
+    `[0];
+
+    if (!claimed) {
+      const existing = this.scheduledEmailRow(input.scheduleId);
+      if (existing?.status === "sent" && existing.message_id) {
+        return {
+          sent: true,
+          messageId: existing.message_id,
+          threadId: existing.thread_id || ""
+        };
+      }
+      throw new Error(
+        existing?.status === "delivery_unknown"
+          ? "Scheduled email delivery is already in an unknown state."
+          : "Scheduled email delivery was not eligible to run."
+      );
+    }
+
+    let payload: ScheduledEmailPayload;
+    let token: string | null;
+    try {
+      payload = await this.decryptScheduledEmailPayload(
+        claimed.encrypted_payload
+      );
+      token = await this.getGmailAccessToken();
+      if (!token) {
+        throw new ApiError(
+          "REAUTHORIZATION_REQUIRED",
+          "Google authorization expired. Please log in again.",
+          401
+        );
+      }
+    } catch {
+      this.sql`
+        UPDATE scheduled_email_jobs SET
+          encrypted_payload = ${"purged"},
+          status = ${"failed"},
+          error_code = ${"pre_send_failed"},
+          updated_at = ${Date.now()}
+        WHERE schedule_id = ${input.scheduleId} AND status = ${"sending"}
+      `;
+      throw new Error(
+        "The scheduled email could not be prepared for delivery."
+      );
+    }
+
+    try {
+      const result = await sendGmailMessage(token, payload);
+      this.sql`
+        UPDATE scheduled_email_jobs SET
+          encrypted_payload = ${"purged"},
+          status = ${"sent"},
+          message_id = ${result.id},
+          thread_id = ${result.threadId},
+          error_code = ${null},
+          updated_at = ${Date.now()}
+        WHERE schedule_id = ${input.scheduleId} AND status = ${"sending"}
+      `;
+      return {
+        sent: true,
+        messageId: result.id,
+        threadId: result.threadId
+      };
+    } catch (error) {
+      // An HTTP response from Gmail is a definitive failure. A transport-level
+      // exception can occur after Gmail accepted the message, so mark it
+      // unknown and never retry automatically.
+      const status = error instanceof ApiError ? "failed" : "delivery_unknown";
+      this.sql`
+        UPDATE scheduled_email_jobs SET
+          encrypted_payload = ${"purged"},
+          status = ${status},
+          error_code = ${
+            status === "delivery_unknown"
+              ? "provider_response_unknown"
+              : "provider_rejected"
+          },
+          updated_at = ${Date.now()}
+        WHERE schedule_id = ${input.scheduleId} AND status = ${"sending"}
+      `;
+      throw new Error(
+        status === "delivery_unknown"
+          ? "Gmail delivery could not be confirmed and will not be retried automatically."
+          : "Gmail rejected the scheduled message."
+      );
+    }
+  }
+
+  async workflowEnsureApplicationBrowserSession(runId: string) {
+    const existing = this.applicationRow(runId);
+    if (!existing) throw new Error("Application run was not found.");
+    if (existing.browserSessionId) return existing.browserSessionId;
+    if (
+      [
+        "ready_for_review",
+        "submitted",
+        "cancelled",
+        "failed",
+        "blocked"
+      ].includes(existing.status)
+    ) {
+      throw new Error("A completed application cannot acquire a browser.");
+    }
+
+    // Acquire and bind the capability in one Agent RPC. The page-processing
+    // step is not allowed to start until this ID is durable, so a later parse,
+    // model, or RPC failure can never orphan an untracked Browser Run.
+    const candidate = await acquireApplicationBrowserSession(this.env);
+    try {
+      const current = this.applicationRow(runId);
+      if (!current) throw new Error("Application run was not found.");
+      if (current.browserSessionId) {
+        await releaseApplicationBrowserSession(this.env, candidate);
+        return current.browserSessionId;
+      }
+      if (
+        [
+          "ready_for_review",
+          "submitted",
+          "cancelled",
+          "failed",
+          "blocked"
+        ].includes(current.status)
+      ) {
+        throw new Error("A completed application cannot acquire a browser.");
+      }
+      const bound = this.sql<{ run_id: string }>`
+        UPDATE application_runs
+        SET browser_session_id = ${candidate}, updated_at = ${Date.now()}
+        WHERE run_id = ${runId}
+          AND browser_session_id IS NULL
+          AND status NOT IN (
+            ${"ready_for_review"}, ${"submitted"}, ${"cancelled"},
+            ${"failed"}, ${"blocked"}
+          )
+        RETURNING run_id
+      `[0];
+      if (!bound) {
+        const winner = this.applicationRow(runId)?.browserSessionId;
+        await releaseApplicationBrowserSession(this.env, candidate);
+        if (winner) return winner;
+        throw new Error("The Browser Run session could not be bound.");
+      }
+    } catch (error) {
+      // If the candidate was not bound, never leave it running without a DB
+      // reference. If it was bound, a replay sees and reuses it above.
+      if (this.applicationRow(runId)?.browserSessionId !== candidate) {
+        await releaseApplicationBrowserSession(this.env, candidate).catch(
+          () => undefined
+        );
+      }
+      throw error;
+    }
+    this.recordApplicationEvent(runId, "browser:acquired");
+    return candidate;
+  }
+
   async workflowProcessApplicationPage(input: {
     runId: string;
     ownerName: string;
     url: string;
     pageIndex: number;
     browserSessionId?: string;
+    initializeBrowserSession?: boolean;
     answers?: Record<string, string>;
     advance?: boolean;
     submitApproved?: boolean;
@@ -3495,13 +4011,18 @@ If there is no durable profile fact, return an empty memories array.`,
   ) {
     const run = this.applicationRow(runId);
     if (!run || run.browserSessionId !== sessionId) return;
-    await releaseApplicationBrowserSession(this.env, sessionId);
-    this.sql`
+    const released = await releaseApplicationBrowserSession(
+      this.env,
+      sessionId
+    );
+    if (!released) return;
+    const cleared = this.sql<{ run_id: string }>`
       UPDATE application_runs
       SET browser_session_id = ${null}, updated_at = ${Date.now()}
       WHERE run_id = ${runId} AND browser_session_id = ${sessionId}
-    `;
-    this.recordApplicationEvent(runId, "browser:released");
+      RETURNING run_id
+    `[0];
+    if (cleared) this.recordApplicationEvent(runId, "browser:released");
   }
 
   async workflowRecordApplicationPage(
@@ -3590,7 +4111,7 @@ If there is no durable profile fact, return an empty memories array.`,
     update: {
       status?: ApplicationStatus;
       currentPage?: number;
-      browserSessionId?: string;
+      browserSessionId?: string | null;
       message?: string;
     }
   ): Promise<ApplicationStatus> {
@@ -3616,7 +4137,11 @@ If there is no durable profile fact, return an empty memories array.`,
       UPDATE application_runs SET
         status = ${effectiveStatus},
         current_page = ${update.currentPage ?? run.currentPage},
-        browser_session_id = ${update.browserSessionId || run.browserSessionId || null},
+        browser_session_id = ${
+          update.browserSessionId === undefined
+            ? run.browserSessionId || null
+            : update.browserSessionId
+        },
         message = ${update.message || run.message || null},
         updated_at = ${Date.now()}
       WHERE run_id = ${runId}
@@ -3781,6 +4306,25 @@ If there is no durable profile fact, return an empty memories array.`,
     _error: unknown
   ) {
     this.sql`DELETE FROM active_workflows WHERE workflow_id = ${instanceId}`;
+    if (workflowName === "SCHEDULED_EMAIL_WORKFLOW") {
+      this.sql`
+        UPDATE scheduled_email_jobs SET
+          encrypted_payload = ${"purged"},
+          status = CASE
+            WHEN status = ${"sending"} THEN ${"delivery_unknown"}
+            WHEN status = ${"scheduled"} THEN ${"failed"}
+            ELSE status
+          END,
+          error_code = CASE
+            WHEN status = ${"sending"} THEN ${"workflow_delivery_unknown"}
+            WHEN status = ${"scheduled"} THEN ${"workflow_failed_before_send"}
+            ELSE error_code
+          END,
+          updated_at = ${Date.now()}
+        WHERE workflow_id = ${instanceId}
+          AND status IN (${"scheduled"}, ${"sending"})
+      `;
+    }
     if (workflowName === "FORM_FILL_WORKFLOW") {
       const run = this.sql<{ run_id: string; status: ApplicationStatus }>`
         SELECT run_id, status FROM application_runs
@@ -3833,6 +4377,7 @@ If there is no durable profile fact, return an empty memories array.`,
 
 export { ScheduleMeetingWorkflow } from "./workflows/scheduleMeeting";
 export { FormFillWorkflow } from "./workflows/formFill";
+export { ScheduledEmailWorkflow } from "./workflows/scheduledEmail";
 export { ChatDirectory };
 
 export default {

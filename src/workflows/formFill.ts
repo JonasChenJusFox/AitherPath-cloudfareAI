@@ -49,6 +49,7 @@ type WorkflowBrowserInput = Parameters<
 };
 
 type WorkflowAgent = ChatAgent & {
+  workflowEnsureApplicationBrowserSession: (runId: string) => Promise<string>;
   workflowProcessApplicationPage: (
     input: WorkflowBrowserInput
   ) => Promise<BrowserResult>;
@@ -59,6 +60,7 @@ type WorkflowAgent = ChatAgent & {
 };
 
 const MAX_PAGE_CYCLES = 20;
+const MAX_DURABLE_OPTIONS = 100;
 // Browser Run is launched with a ten-minute keep-alive. Human input must
 // arrive before that reusable context can be collected.
 export const INTERRUPT_TIMEOUT = "8 minutes";
@@ -68,12 +70,41 @@ export type BrowserRetryPhase =
   | "next_click"
   | "add_repeat";
 
+export type BrowserRetryErrorCategory =
+  | "capacity"
+  | "session"
+  | "timeout"
+  | "resource"
+  | "form"
+  | "navigation"
+  | "unknown";
+
+export type BrowserRetryErrorCode =
+  | "browser_capacity_exhausted"
+  | "browser_session_unavailable"
+  | "browser_step_timed_out"
+  | "workflow_resource_limit"
+  | "form_mapping_failed"
+  | "page_navigation_failed"
+  | "browser_step_failed";
+
+export type BrowserRetryDiagnostic = {
+  errorCode: BrowserRetryErrorCode;
+  errorCategory: BrowserRetryErrorCategory;
+};
+
 function plainJson<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }
 
 /** Remove RPC proxy/dispose symbols before a Browser result enters durable state. */
 function durableBrowserResult(value: BrowserResult) {
+  const durableWaitingField = (
+    field: ApplicationPageResult["waitingFields"][number]
+  ) => ({
+    ...field,
+    options: field.options?.slice(0, MAX_DURABLE_OPTIONS)
+  });
   return plainJson({
     ats: value.ats,
     url: value.url,
@@ -90,6 +121,7 @@ function durableBrowserResult(value: BrowserResult) {
         currentValue: _currentValue,
         selectedValues: _selectedValues,
         checked: _checked,
+        options,
         optionDetails,
         ...descriptor
       } = field.descriptor;
@@ -97,9 +129,10 @@ function durableBrowserResult(value: BrowserResult) {
         ...safeField,
         descriptor: {
           ...descriptor,
-          optionDetails: optionDetails?.map(
-            ({ selected: _selected, ...option }) => option
-          )
+          options: options?.slice(0, MAX_DURABLE_OPTIONS),
+          optionDetails: optionDetails
+            ?.slice(0, MAX_DURABLE_OPTIONS)
+            .map(({ selected: _selected, ...option }) => option)
         }
       };
     }),
@@ -107,8 +140,13 @@ function durableBrowserResult(value: BrowserResult) {
     errors: value.errors,
     operations: value.operations,
     nextAction: value.nextAction,
-    waitingFields: value.waitingFields,
-    interruption: value.interruption,
+    waitingFields: value.waitingFields.map(durableWaitingField),
+    interruption: value.interruption
+      ? {
+          ...value.interruption,
+          fields: value.interruption.fields?.map(durableWaitingField)
+        }
+      : undefined,
     submissionOutcome: value.submissionOutcome,
     submissionReceipt: value.submissionReceipt,
     browserSessionId: value.browserSessionId
@@ -119,14 +157,123 @@ function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : String(error);
 }
 
+function errorClassificationText(
+  error: unknown,
+  depth = 0,
+  seen = new Set<object>()
+): string {
+  if (depth > 4 || error === null || error === undefined) return "";
+  if (typeof error === "string") return error.slice(0, 4_000);
+  if (typeof error !== "object") return String(error).slice(0, 200);
+  if (seen.has(error)) return "";
+  seen.add(error);
+
+  try {
+    const candidate = error as {
+      name?: unknown;
+      message?: unknown;
+      code?: unknown;
+      status?: unknown;
+      cause?: unknown;
+      errors?: unknown;
+    };
+    const parts = [
+      candidate.name,
+      candidate.message,
+      candidate.code,
+      candidate.status
+    ].flatMap((value) =>
+      typeof value === "string" || typeof value === "number"
+        ? [String(value).slice(0, 4_000)]
+        : []
+    );
+    if (candidate.cause !== undefined) {
+      parts.push(errorClassificationText(candidate.cause, depth + 1, seen));
+    }
+    if (Array.isArray(candidate.errors)) {
+      for (const nested of candidate.errors.slice(0, 5)) {
+        parts.push(errorClassificationText(nested, depth + 1, seen));
+      }
+    }
+    return parts.filter(Boolean).join(" ");
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Convert provider diagnostics into a small, non-sensitive vocabulary before
+ * anything crosses the Workflow -> Agent durable boundary. Never add raw
+ * messages, URLs, selectors, form values, or provider response bodies here.
+ */
+export function classifyBrowserRetryError(
+  error: unknown
+): BrowserRetryDiagnostic {
+  // This text is used only for in-memory classification and is never returned
+  // from this function or copied into a durable Workflow payload.
+  const message = errorClassificationText(error);
+  if (
+    /(?:\b429\b|too many requests|rate.?limit|browser capacity|concurren(?:cy|t)|unable to create (?:a )?new browser|daily (?:limit|quota)|quota exceeded)/i.test(
+      message
+    )
+  ) {
+    return {
+      errorCode: "browser_capacity_exhausted",
+      errorCategory: "capacity"
+    };
+  }
+  if (
+    /(?:session.*(?:expired|no longer|not found|closed|idle)|could not be reconnected|no reusable application page|original browser context|target page.*closed|browser.*disconnected)/i.test(
+      message
+    )
+  ) {
+    return {
+      errorCode: "browser_session_unavailable",
+      errorCategory: "session"
+    };
+  }
+  if (
+    /(?:1\s*mi?b|exceededcpu|cpu (?:time|limit)|memory limit|result.*too large|response.*too large|max_output_tokens|maximum output|context length|token limit|size limit)/i.test(
+      message
+    )
+  ) {
+    return {
+      errorCode: "workflow_resource_limit",
+      errorCategory: "resource"
+    };
+  }
+  if (
+    /(?:unexpected end of json|json(?:\.parse| parse| parsing)|invalid json|structured output|schema validation|field map|mapping response)/i.test(
+      message
+    )
+  ) {
+    return { errorCode: "form_mapping_failed", errorCategory: "form" };
+  }
+  if (/(?:time(?:d)?\s*out|timeout)/i.test(message)) {
+    return {
+      errorCode: "browser_step_timed_out",
+      errorCategory: "timeout"
+    };
+  }
+  if (
+    /(?:navigation|net::err|page (?:failed|could not|did not) load|failed to load|http status|name_not_resolved)/i.test(
+      message
+    )
+  ) {
+    return {
+      errorCode: "page_navigation_failed",
+      errorCategory: "navigation"
+    };
+  }
+  return { errorCode: "browser_step_failed", errorCategory: "unknown" };
+}
+
 export function isWorkflowTimeout(error: unknown) {
   return /(?:time(?:d)?\s*out|timeout|expired)/i.test(errorMessage(error));
 }
 
 export function shouldReplaceBrowserSession(error: unknown) {
-  return /(?:session (?:expired|no longer)|could not be reconnected|no reusable application page|original browser context)/i.test(
-    errorMessage(error)
-  );
+  return classifyBrowserRetryError(error).errorCategory === "session";
 }
 
 export function shouldReplaceBrowserSessionForRetry(
@@ -193,8 +340,10 @@ export class FormFillWorkflow extends AgentWorkflow<
     const input = event.payload;
     let currentUrl = input.jobUrl;
     let browserSessionId: string | undefined;
+    let initializeBrowserSession = false;
     let answers: Record<string, string> = {};
     let interruptSequence = 0;
+    let retrySequence = 0;
     // Rebuilt deterministically when the workflow replays. An uncertain Add
     // action is never clicked a second time with the same observed count.
     const attemptedAddOperationKeys = new Set<string>();
@@ -226,7 +375,13 @@ export class FormFillWorkflow extends AgentWorkflow<
         try {
           await step.do(
             `release-terminal-browser-${status}`,
-            { retries: { limit: 0, delay: "1 second" } },
+            {
+              retries: {
+                limit: 2,
+                delay: "5 seconds",
+                backoff: "exponential"
+              }
+            },
             () =>
               (
                 this.agent as unknown as WorkflowAgent
@@ -308,14 +463,18 @@ export class FormFillWorkflow extends AgentWorkflow<
       | { resumed: true; replaceSession: boolean }
       | { resumed: false; outcome: WorkflowOutcome }
     > => {
+      retrySequence += 1;
+      const diagnostic = classifyBrowserRetryError(error);
       let interruptId: string;
       try {
         interruptId = await createInterrupt(
           "retry",
           {
+            pageIndex,
             phase,
-            error: errorMessage(error),
-            mayHaveActed: browserActionMayHaveActed(phase)
+            mayHaveActed: browserActionMayHaveActed(phase),
+            retryAttempt: retrySequence,
+            ...diagnostic
           },
           pageIndex,
           cycle
@@ -435,6 +594,40 @@ export class FormFillWorkflow extends AgentWorkflow<
       return { resumed: true };
     };
 
+    const releaseStaleBrowserSession = async (
+      pageIndex: number,
+      cycle: number
+    ) => {
+      if (!browserSessionId) return true;
+      const staleSessionId = browserSessionId;
+      try {
+        await step.do(
+          `release-stale-browser-${pageIndex}-${cycle}-${retrySequence}`,
+          {
+            retries: {
+              limit: 2,
+              delay: "5 seconds",
+              backoff: "exponential"
+            }
+          },
+          () =>
+            (
+              this.agent as unknown as WorkflowAgent
+            ).workflowReleaseApplicationBrowserSession(
+              input.runId,
+              staleSessionId
+            )
+        );
+        browserSessionId = undefined;
+        initializeBrowserSession = false;
+        return true;
+      } catch {
+        // The server keeps the DB capability when the provider still reports
+        // the session active, preventing an untracked replacement session.
+        return false;
+      }
+    };
+
     await this.agent.workflowUpdateApplication(input.runId, {
       status: "running",
       message: "Opening the application and identifying the ATS."
@@ -444,17 +637,33 @@ export class FormFillWorkflow extends AgentWorkflow<
       let advanced = false;
 
       for (let cycle = 0; cycle < MAX_PAGE_CYCLES; cycle += 1) {
+        if (!browserSessionId) {
+          try {
+            browserSessionId = (await step.do(
+              `ensure-browser-session-${pageIndex}-${cycle}`,
+              { retries: { limit: 0, delay: "1 second" } },
+              () =>
+                (
+                  this.agent as unknown as WorkflowAgent
+                ).workflowEnsureApplicationBrowserSession(input.runId)
+            )) as string;
+            initializeBrowserSession = true;
+          } catch (error) {
+            const retry = await pauseForRetry(
+              error,
+              "observe_and_fill",
+              pageIndex,
+              cycle
+            );
+            if (!retry.resumed) return retry.outcome;
+            continue;
+          }
+        }
         let observed: DurableBrowserResult;
         try {
           observed = (await step.do(
             `observe-and-fill-${pageIndex}-${cycle}`,
-            {
-              retries: {
-                limit: 3,
-                delay: "2 seconds",
-                backoff: "exponential"
-              }
-            },
+            { retries: { limit: 0, delay: "1 second" } },
             async () =>
               durableBrowserResult(
                 await (
@@ -465,6 +674,7 @@ export class FormFillWorkflow extends AgentWorkflow<
                   url: currentUrl,
                   pageIndex,
                   browserSessionId,
+                  initializeBrowserSession,
                   answers,
                   advance: false
                 })
@@ -484,11 +694,20 @@ export class FormFillWorkflow extends AgentWorkflow<
             cycle
           );
           if (!retry.resumed) return retry.outcome;
-          if (retry.replaceSession) browserSessionId = undefined;
+          if (
+            retry.replaceSession &&
+            !(await releaseStaleBrowserSession(pageIndex, cycle))
+          ) {
+            return complete(
+              "failed",
+              "The expired Browser Run session could not be closed safely, so no replacement was opened. Try again after the provider releases it."
+            );
+          }
           continue;
         }
 
         browserSessionId = observed.browserSessionId;
+        initializeBrowserSession = false;
         currentUrl = observed.url;
         await this.agent.workflowRecordApplicationPage(input.runId, observed);
         await this.reportProgress({
@@ -676,7 +895,15 @@ export class FormFillWorkflow extends AgentWorkflow<
               cycle
             );
             if (!retry.resumed) return retry.outcome;
-            if (retry.replaceSession) browserSessionId = undefined;
+            if (
+              retry.replaceSession &&
+              !(await releaseStaleBrowserSession(pageIndex, cycle))
+            ) {
+              return complete(
+                "failed",
+                "The expired Browser Run session could not be closed safely, so no replacement was opened."
+              );
+            }
             continue;
           }
 
@@ -887,9 +1114,19 @@ export class FormFillWorkflow extends AgentWorkflow<
             cycle
           );
           if (!retry.resumed) return retry.outcome;
+          if (
+            retry.replaceSession &&
+            !(await releaseStaleBrowserSession(pageIndex, cycle))
+          ) {
+            return complete(
+              "failed",
+              "The expired Browser Run session could not be closed safely, so no replacement was opened."
+            );
+          }
           // Preserve the browser session after an uncertain Next result. The
           // next cycle observes first and discovers whether navigation already
-          // happened before deciding if another click is safe.
+          // happened before deciding if another click is safe. Only the
+          // deterministic demo may replace a session at this boundary.
           continue;
         }
       }

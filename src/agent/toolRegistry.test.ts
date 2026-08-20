@@ -50,9 +50,11 @@ afterEach(() => {
 });
 
 describe("typed tool registry", () => {
-  it("requires server-side approval for both external write tools", () => {
+  it("requires server-side approval for external write tools", () => {
     const tools = createToolRegistry(createContext());
     expect(tools.sendGmailEmail.needsApproval).toBe(true);
+    expect(tools.scheduleGmailEmail.needsApproval).toBe(true);
+    expect(tools.setDefaultTimeZone.needsApproval).toBe(true);
     expect(tools.createCalendarEvent.needsApproval).toBe(true);
   });
 
@@ -67,6 +69,31 @@ describe("typed tool registry", () => {
       ok: false,
       error: { code: "AUTHENTICATION_REQUIRED" }
     });
+  });
+
+  it("does not let generic memory saving bypass default-time-zone approval", async () => {
+    const saveMemory = vi.fn(async (key: string, value: string) => ({
+      key,
+      value,
+      createdAt: 1,
+      updatedAt: 1
+    }));
+    const tools = createToolRegistry({
+      ...createContext(),
+      latestUserText: "Remember that my time zone is America/New_York",
+      saveMemory
+    });
+
+    const output = await tools.saveSessionMemory.execute!(
+      { key: "profile:timezone", value: "America/New_York" },
+      { toolCallId: "call-timezone", messages: [] }
+    );
+
+    expect(output).toMatchObject({
+      ok: false,
+      error: { code: "VALIDATION_ERROR" }
+    });
+    expect(saveMemory).not.toHaveBeenCalled();
   });
 
   it("executes a selected job tool and returns normalized results", async () => {
