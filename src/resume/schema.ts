@@ -3,6 +3,18 @@ import { z } from "zod";
 const optionalText = (max: number) => z.string().trim().max(max).optional();
 const text = (max: number) => z.string().trim().min(1).max(max);
 
+export const resumeNaturalLanguagesSchema = z
+  .array(
+    z
+      .object({
+        name: text(120),
+        proficiency: optionalText(120),
+        evidence: optionalText(500)
+      })
+      .strict()
+  )
+  .max(50);
+
 export const resumeProfileSchema = z
   .object({
     name: optionalText(160),
@@ -18,6 +30,7 @@ export const resumeProfileSchema = z
       .strict()
       .optional(),
     summary: optionalText(3000),
+    naturalLanguages: resumeNaturalLanguagesSchema.optional(),
     skills: z
       .array(
         z.object({
@@ -86,6 +99,14 @@ export function normalizeResumeProfile(
   const parsed = resumeProfileSchema.parse(input);
   return {
     ...parsed,
+    ...(parsed.naturalLanguages === undefined
+      ? {}
+      : {
+          naturalLanguages: parsed.naturalLanguages.map((language) => ({
+            ...language,
+            name: language.name.trim()
+          }))
+        }),
     skills: parsed.skills.map((skill) => ({
       ...skill,
       name: skill.name.trim()

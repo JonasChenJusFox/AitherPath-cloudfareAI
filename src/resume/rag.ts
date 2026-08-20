@@ -37,6 +37,12 @@ export function resumeChunks(
 ): Omit<ResumeVectorChunk, "id">[] {
   const chunks: Omit<ResumeVectorChunk, "id">[] = [];
   if (profile.summary) chunks.push({ kind: "summary", text: profile.summary });
+  for (const language of profile.naturalLanguages || []) {
+    chunks.push({
+      kind: "language",
+      text: `Natural language: ${language.name}${language.proficiency ? ` (${language.proficiency})` : ""}${language.evidence ? `. Evidence: ${language.evidence}` : ""}`
+    });
+  }
   for (const skill of profile.skills) {
     chunks.push({
       kind: "skill",
@@ -114,6 +120,7 @@ export async function retrieveResumeContext(
     const kind = metadata.kind;
     if (
       kind !== "summary" &&
+      kind !== "language" &&
       kind !== "skill" &&
       kind !== "project" &&
       kind !== "education" &&

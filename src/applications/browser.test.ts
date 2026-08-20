@@ -42,6 +42,7 @@ const repeatableProfile = {
   preferences: {},
   demographics: {},
   resume: {
+    naturalLanguages: [{ name: "Vietnamese" }],
     skills: [{ name: "TypeScript" }, { name: "Cloudflare Workers" }],
     projects: [],
     education: [
@@ -68,6 +69,60 @@ const repeatableProfile = {
 } satisfies ApplicantProfile;
 
 describe("application browser safety", () => {
+  it("resolves a language matrix checkbox without creating a HITL question", () => {
+    const descriptor = {
+      fieldId: "language-vie",
+      tag: "input" as const,
+      type: "checkbox",
+      controlKind: "checkbox" as const,
+      label: "Vietnamese (VIE)",
+      nearbyText: "Vietnamese (VIE) Language Skill(s) (Check all that apply)",
+      required: true,
+      locatorHint: "#language-vie"
+    };
+    const mapping = {
+      fieldId: descriptor.fieldId,
+      canonicalKey: null,
+      confidence: 0.99,
+      requiresUser: false,
+      sensitive: false,
+      valueSource: "profile" as const,
+      evidence: ["language matrix"]
+    };
+    const resolved = resolveApplicationField(
+      descriptor,
+      mapping,
+      undefined,
+      profileValueForDescriptor(repeatableProfile, null, descriptor)
+    );
+
+    expect(resolved.value).toBe("Yes");
+    expect(shouldFillResolvedField(resolved)).toBe(true);
+    expect(waitingFieldFor(resolved)).toBeNull();
+    expect(
+      expectedCheckStateForField("checkbox", descriptor, resolved.value!)
+    ).toMatchObject({ checked: true, reason: "boolean-value" });
+  });
+
+  it("keeps stable field IDs unchanged when a value-free group prompt is added", () => {
+    const descriptor = {
+      tag: "input" as const,
+      type: "checkbox",
+      name: "cards[test][field0]",
+      label: "Vietnamese (VIE)",
+      required: true,
+      locatorHint: "input[name='cards[test][field0]']"
+    };
+    const descriptorWithNearbyText = {
+      ...descriptor,
+      nearbyText: "Vietnamese (VIE) Language Skill(s) (Check all that apply)"
+    };
+
+    expect(stableFieldId(descriptor)).toBe(
+      stableFieldId(descriptorWithNearbyText)
+    );
+  });
+
   it("detects supported ATS hosts", () => {
     expect(detectAts("https://boards.greenhouse.io/acme/jobs/1")).toBe(
       "greenhouse"

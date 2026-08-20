@@ -3,6 +3,7 @@ import { z } from "zod";
 import {
   resumeParseRequestSchema,
   resumeProfileSchema,
+  resumeNaturalLanguagesSchema,
   normalizeResumeProfile
 } from "../../resume/schema";
 import { safeToolExecution } from "../toolErrors";
@@ -46,6 +47,19 @@ const resumeResponseSchema = {
       required: ["linkedin", "github", "portfolio"]
     },
     summary: nullableString,
+    naturalLanguages: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          name: { type: "string", minLength: 1, maxLength: 120 },
+          proficiency: nullableString,
+          evidence: nullableString
+        },
+        required: ["name", "proficiency", "evidence"]
+      }
+    },
     skills: {
       type: "array",
       items: {
@@ -118,6 +132,7 @@ const resumeResponseSchema = {
     "location",
     "links",
     "summary",
+    "naturalLanguages",
     "skills",
     "projects",
     "education",
@@ -180,6 +195,26 @@ function normalizeModelProfile(value: unknown) {
       ? emailCandidate
       : undefined;
   const rawLinks = asRecord(raw.links);
+
+  if (!Array.isArray(raw.naturalLanguages)) {
+    throw new ResumeParseError(
+      "OpenAI returned an invalid natural-language list."
+    );
+  }
+  const naturalLanguages = raw.naturalLanguages.map((item) => {
+    const language = asRecord(item);
+    const name = optionalValue(language?.name);
+    if (!name) {
+      throw new ResumeParseError(
+        "OpenAI returned an invalid natural-language entry."
+      );
+    }
+    return {
+      name,
+      proficiency: optionalValue(language?.proficiency),
+      evidence: optionalValue(language?.evidence)
+    };
+  });
 
   const skills = Array.isArray(raw.skills)
     ? raw.skills
@@ -266,6 +301,7 @@ function normalizeModelProfile(value: unknown) {
         }
       : undefined,
     summary: optionalValue(raw.summary),
+    naturalLanguages,
     skills,
     projects,
     education,
@@ -274,7 +310,10 @@ function normalizeModelProfile(value: unknown) {
 }
 
 export const saveResumeProfileSchema = resumeProfileSchema
-  .extend({ sourceName: z.string().trim().max(240).optional() })
+  .extend({
+    naturalLanguages: resumeNaturalLanguagesSchema,
+    sourceName: z.string().trim().max(240).optional()
+  })
   .strict();
 
 export function createResumeTools(context: AgentToolContext) {
@@ -328,7 +367,7 @@ export async function parseResumeText(env: Env, request: unknown) {
     {
       role: "system",
       content:
-        "Extract only information explicitly present in the resume. Include phone and LinkedIn, GitHub, or portfolio links when explicitly present. Do not invent dates, technologies, employers, or contact details. Return null for missing scalar values, empty arrays for missing lists, and omit incomplete project or experience records by returning an empty list entry only when the record is supported by the document."
+        "Extract only information explicitly present in the resume. Include phone and LinkedIn, GitHub, or portfolio links when explicitly present. Extract naturalLanguages only when the resume explicitly claims a natural/human language or language proficiency; put only the language name in name and any fluency term in proficiency, and never put programming languages or technologies there. Do not invent dates, technologies, employers, languages, proficiency, or contact details. Return null for missing scalar values, empty arrays for missing lists, and omit incomplete project or experience records by returning an empty list entry only when the record is supported by the document."
     },
     {
       role: "user",

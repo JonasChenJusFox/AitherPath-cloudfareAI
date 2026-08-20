@@ -27,6 +27,39 @@ describe("application field mapper", () => {
     ).toBe("contact.email");
   });
 
+  it("maps Lever language checkboxes before abbreviations can collide", async () => {
+    const languageFields = ["English (ENG)", "Telugu (TEL)", "Polish"].map(
+      (label, index) =>
+        field({
+          fieldId: `language-${index}`,
+          tag: "input",
+          type: "checkbox",
+          controlKind: "checkbox",
+          name: "cards[test][field0]",
+          label,
+          nearbyText: `${label} Language Skill(s) (Check all that apply)`,
+          required: true
+        })
+    );
+
+    const mappings = await mapFormFields({} as Env, languageFields);
+    expect(mappings).toHaveLength(languageFields.length);
+    expect(
+      mappings.every(
+        (mapping) =>
+          mapping.canonicalKey === null &&
+          mapping.requiresUser === false &&
+          mapping.valueSource === "profile"
+      )
+    ).toBe(true);
+    expect(mappings[1]?.evidence.join(" ")).toMatch(/tel/i);
+    expect(
+      deterministicFieldMapping(
+        field({ type: "tel", label: "Telephone number" })
+      )?.canonicalKey
+    ).toBe("contact.phone");
+  });
+
   it("requires the user for sponsorship and authorization answers", () => {
     const sponsorship = deterministicFieldMapping(
       field({ label: "Will you now or later require sponsorship?" })

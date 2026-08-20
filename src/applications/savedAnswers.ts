@@ -218,6 +218,17 @@ export function selectSavedAnswer(
 ) {
   const question = normalizeApplicationQuestion(applicationQuestionText(field));
   const sensitive = isSensitiveKey(canonicalKey);
+  const exactQuestionOnly =
+    !canonicalKey &&
+    (field.tag === "select" ||
+      field.type === "checkbox" ||
+      field.type === "radio" ||
+      field.controlKind === "checkbox" ||
+      field.controlKind === "radio" ||
+      field.controlKind === "native_select" ||
+      field.controlKind === "native_multiselect" ||
+      field.controlKind === "combobox" ||
+      field.controlKind === "multiselect");
 
   const eligible = candidates.filter(
     (candidate) =>
@@ -243,9 +254,13 @@ export function selectSavedAnswer(
       return { candidate, score, exactCanonical, exactQuestion };
     })
     .filter(({ exactCanonical, exactQuestion, score }) =>
-      sensitive
-        ? exactCanonical
-        : exactCanonical || exactQuestion || score >= minimumSemanticSimilarity
+      exactQuestionOnly
+        ? exactQuestion
+        : sensitive
+          ? exactCanonical
+          : exactCanonical ||
+            exactQuestion ||
+            score >= minimumSemanticSimilarity
     )
     .sort(
       (left, right) =>

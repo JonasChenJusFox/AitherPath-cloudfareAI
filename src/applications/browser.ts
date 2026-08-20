@@ -13,6 +13,7 @@ import {
   type ExpectedControlState
 } from "./controlAdapters";
 import { mapFormFields } from "./fieldMapper";
+import { languageMatrixAnswer, languageMatrixTarget } from "./languageMatrix";
 import { isExplicitPermanentProfileKey, profileValue } from "./profile";
 import {
   planRepeatableSection,
@@ -393,11 +394,20 @@ export async function discoverFormFields(page: Page) {
                   /^(?:button|submit)$/i.test(html.type || "")
                 ? html.value
                 : undefined;
+          const applicationQuestion = html.closest(
+            ".application-question.custom-question"
+          );
+          const applicationQuestionPrompt = applicationQuestion?.querySelector(
+            ".application-label.full-width.multiple-select > .text, .application-label > .text"
+          );
           const heading = html
             .closest("fieldset, section, form, div")
             ?.querySelector("legend, h1, h2, h3, h4");
           const labelledText = staticText(labelled);
           const siblingLabelText = staticText(siblingLabel);
+          const applicationQuestionPromptText = staticText(
+            applicationQuestionPrompt
+          );
           const headingText = staticText(heading);
           const staticLabel =
             labelledText ||
@@ -410,6 +420,7 @@ export async function discoverFormFields(page: Page) {
             labelledText,
             siblingLabelText,
             ariaLabelledText,
+            applicationQuestionPromptText,
             headingText
           ]
             .filter(Boolean)
@@ -884,8 +895,10 @@ export function waitingFieldFor(
 export function profileValueForDescriptor(
   profile: ApplicantProfile,
   key: FieldMapping["canonicalKey"],
-  descriptor: Pick<FormFieldDescriptor, "repeatKind" | "repeatIndex">
+  descriptor: Partial<FormFieldDescriptor>
 ) {
+  const languageAnswer = languageMatrixAnswer(profile.resume, descriptor);
+  if (languageAnswer !== undefined) return languageAnswer;
   const index = descriptor.repeatIndex;
   if (index !== undefined && descriptor.repeatKind === "education") {
     const item = profile.resume.education[index];
@@ -1685,12 +1698,11 @@ export async function processApplicationPage(
     const descriptors = await discoverFormFields(page);
     const mappings = await mapFormFields(env, descriptors);
     const answers = input.answers || {};
-    const candidatesById = new Map(
-      (input.savedAnswerCandidates || []).map((candidate) => [
-        candidate.answerId,
-        candidate
-      ])
-    );
+    const baseSavedAnswerCandidates = input.savedAnswerCandidates || [];
+    const retrievedCandidatesByFieldId = new Map<
+      string,
+      SavedAnswerCandidate[]
+    >();
     if (input.ownerName) {
       // Query only unresolved questions and cap the count. A large ATS page
       // must not trigger unbounded embedding traffic; retrieval failure safely
@@ -1701,6 +1713,7 @@ export async function processApplicationPage(
             (field) => field.fieldId === mapping.fieldId
           );
           return (
+            !languageMatrixTarget(descriptor || {}) &&
             !answers[mapping.fieldId] &&
             (mapping.requiresUser ||
               !profileValueForDescriptor(
@@ -1719,42 +1732,63 @@ export async function processApplicationPage(
           const question = descriptor
             ? applicationQuestionText(descriptor)
             : "";
-          if (!question) return [];
+          if (!question) {
+            return { fieldId: mapping.fieldId, candidates: [] };
+          }
           try {
-            return await retrieveRelevantMemories(
+            const memories = await retrieveRelevantMemories(
               env,
               input.ownerName!,
               `Job application question: ${question}`,
               5
             );
+            return {
+              fieldId: mapping.fieldId,
+              candidates: memories
+                .map(parseSavedAnswerMemory)
+                .filter((candidate): candidate is SavedAnswerCandidate =>
+                  Boolean(candidate)
+                )
+            };
           } catch {
-            return [];
+            return { fieldId: mapping.fieldId, candidates: [] };
           }
         })
       );
-      for (const memory of retrievedGroups.flat()) {
-        const candidate = parseSavedAnswerMemory(memory);
-        if (!candidate) continue;
-        const existing = candidatesById.get(candidate.answerId);
-        if (
-          !existing ||
-          (candidate.similarity || 0) > (existing.similarity || 0)
-        ) {
-          candidatesById.set(candidate.answerId, candidate);
+      for (const group of retrievedGroups) {
+        const candidatesById = new Map(
+          baseSavedAnswerCandidates.map((candidate) => [
+            candidate.answerId,
+            candidate
+          ])
+        );
+        for (const candidate of group.candidates) {
+          const existing = candidatesById.get(candidate.answerId);
+          if (
+            !existing ||
+            (candidate.similarity || 0) > (existing.similarity || 0)
+          ) {
+            candidatesById.set(candidate.answerId, candidate);
+          }
         }
+        retrievedCandidatesByFieldId.set(group.fieldId, [
+          ...candidatesById.values()
+        ]);
       }
     }
-    const savedAnswerCandidates = [...candidatesById.values()];
     const fields: ResolvedField[] = mappings.map((mapping) => {
       const descriptor = descriptors.find(
         (field) => field.fieldId === mapping.fieldId
       )!;
-      const reusableAnswer = selectSavedAnswer(
-        descriptor,
-        mapping.canonicalKey,
-        savedAnswerCandidates,
-        0.84
-      );
+      const reusableAnswer = languageMatrixTarget(descriptor)
+        ? undefined
+        : selectSavedAnswer(
+            descriptor,
+            mapping.canonicalKey,
+            retrievedCandidatesByFieldId.get(mapping.fieldId) ||
+              baseSavedAnswerCandidates,
+            0.84
+          );
       return resolveApplicationField(
         descriptor,
         mapping,

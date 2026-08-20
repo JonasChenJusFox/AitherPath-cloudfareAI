@@ -4,6 +4,12 @@ export type ResumeSkill = {
   evidence?: string;
 };
 
+export type ResumeNaturalLanguage = {
+  name: string;
+  proficiency?: string;
+  evidence?: string;
+};
+
 export type ResumeProject = {
   name: string;
   description: string;
@@ -39,6 +45,8 @@ export type ResumeProfile = {
     portfolio?: string;
   };
   summary?: string;
+  /** Natural/human languages explicitly claimed in the resume. */
+  naturalLanguages?: ResumeNaturalLanguage[];
   skills: ResumeSkill[];
   projects: ResumeProject[];
   education: ResumeEducation[];
@@ -48,6 +56,12 @@ export type ResumeProfile = {
 export type ResumeVectorChunk = {
   id: string;
   text: string;
-  kind: "summary" | "skill" | "project" | "education" | "experience";
+  kind:
+    | "summary"
+    | "language"
+    | "skill"
+    | "project"
+    | "education"
+    | "experience";
   score?: number;
 };

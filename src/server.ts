@@ -1699,11 +1699,6 @@ export class ChatAgent extends AIChatAgent<Env> {
         throw new Error("The application initiation type is invalid.");
       }
     }
-    if (!isDemo && !this.getResumeProfileLocal()) {
-      throw new Error(
-        "Upload and save a resume before starting an application."
-      );
-    }
     const existing = this.applicationRow(params.runId);
     if (existing?.workflowId) {
       return { runId: existing.runId, workflowId: existing.workflowId };
@@ -1711,6 +1706,17 @@ export class ChatAgent extends AIChatAgent<Env> {
     if (existing) {
       throw new Error(
         "This application run already exists but has no durable workflow. Start a new draft."
+      );
+    }
+    const savedResume = isDemo ? null : this.getResumeProfileLocal();
+    if (!isDemo && !savedResume) {
+      throw new Error(
+        "Upload and save a resume before starting an application."
+      );
+    }
+    if (savedResume?.naturalLanguages === undefined) {
+      throw new Error(
+        "Resume language analysis is unavailable. Re-upload the resume before starting Auto Apply."
       );
     }
     this.sql`
@@ -3945,6 +3951,11 @@ If there is no durable profile fact, return an empty memories array.`,
         }
       : this.getResumeProfileLocal();
     if (!resume) throw new Error("The resume profile is unavailable.");
+    if (!isDemo && resume.naturalLanguages === undefined) {
+      throw new Error(
+        "Resume language analysis is unavailable. Re-upload the resume and start a fresh Auto Apply draft."
+      );
+    }
     if (input.submitApproved) {
       const run = this.sql<{
         approval_token: string | null;

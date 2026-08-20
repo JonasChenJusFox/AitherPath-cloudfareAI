@@ -296,7 +296,7 @@ export function browserActionMayHaveActed(phase: BrowserRetryPhase) {
 }
 
 export function isRecoverableBrowserError(error: unknown) {
-  return !/(?:resume profile is unavailable|final submission has not been explicitly approved|approval token|only PDF resume files)/i.test(
+  return !/(?:resume profile is unavailable|resume language analysis is unavailable|final submission has not been explicitly approved|approval token|only PDF resume files)/i.test(
     errorMessage(error)
   );
 }
@@ -684,7 +684,11 @@ export class FormFillWorkflow extends AgentWorkflow<
           if (!isRecoverableBrowserError(error)) {
             return complete(
               "failed",
-              "The application encountered a non-recoverable profile or approval error. No submission was attempted."
+              /resume language analysis is unavailable/i.test(
+                errorMessage(error)
+              )
+                ? "This draft uses an older resume profile. Re-upload the resume, then start a fresh Auto Apply draft. No submission was attempted."
+                : "The application encountered a non-recoverable profile or approval error. No submission was attempted."
             );
           }
           const retry = await pauseForRetry(

@@ -3,6 +3,7 @@ import type {
   FieldMapping,
   FormFieldDescriptor
 } from "./types";
+import { languageMatrixTarget } from "./languageMatrix";
 
 type Rule = {
   key: CanonicalProfileKey;
@@ -12,7 +13,7 @@ type Rule = {
 
 const RULES: Rule[] = [
   { key: "contact.email", pattern: /(^|\b)(e-?mail)(\b|$)/i },
-  { key: "contact.phone", pattern: /phone|mobile|telephone|\btel\b/i },
+  { key: "contact.phone", pattern: /phone|mobile|telephone/i },
   { key: "identity.firstName", pattern: /first\s*name|given[-_ ]?name/i },
   {
     key: "identity.lastName",
@@ -146,6 +147,22 @@ export function deterministicFieldMapping(
 ): FieldMapping | null {
   const text = fieldText(field);
   if (field.tag === "button" || field.controlKind === "button") return null;
+
+  const languageTarget = languageMatrixTarget(field);
+  if (languageTarget) {
+    return {
+      fieldId: field.fieldId,
+      // The target language is part of this exact question, not one shared
+      // reusable profile key. Keeping it null prevents an English answer from
+      // being reused for Swedish or Telugu through canonical-key memory.
+      canonicalKey: null,
+      confidence: 0.99,
+      requiresUser: false,
+      sensitive: false,
+      valueSource: "profile",
+      evidence: [`ISO 639 language matrix: ${languageTarget.code}`]
+    };
+  }
 
   const exactAutocomplete: Partial<Record<string, CanonicalProfileKey>> = {
     email: "contact.email",

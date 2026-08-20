@@ -176,6 +176,7 @@ describe("form-fill workflow error classification", () => {
 
   it.each([
     "Resume profile is unavailable.",
+    "Resume language analysis is unavailable. Re-upload the resume.",
     new Error("Final submission has not been explicitly approved."),
     "The approval token is invalid.",
     "Only PDF resume files can be uploaded."

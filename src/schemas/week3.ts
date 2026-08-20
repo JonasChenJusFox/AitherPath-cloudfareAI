@@ -2,6 +2,7 @@ import { z } from "zod";
 import { timeZoneSchema as validTimeZoneSchema } from "../agent/time";
 import {
   resumeProfileSchema,
+  resumeNaturalLanguagesSchema,
   resumeParseRequestSchema
 } from "../resume/schema";
 
@@ -62,7 +63,10 @@ export const memoryPostSchema = z.object({
 });
 
 export const resumeProfilePostSchema = resumeProfileSchema
-  .extend({ sourceName: z.string().trim().max(240).optional() })
+  .extend({
+    naturalLanguages: resumeNaturalLanguagesSchema,
+    sourceName: z.string().trim().max(240).optional()
+  })
   .strict();
 
 export { resumeParseRequestSchema };

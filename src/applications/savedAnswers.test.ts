@@ -110,6 +110,25 @@ describe("saved application answer matching", () => {
     ).toBeUndefined();
   });
 
+  it("never fuzzily reuses one language checkbox answer for another", () => {
+    const candidate = answer("English (ENG)", "No", null, {
+      similarity: 0.99
+    });
+    const english = {
+      ...field("English (ENG)"),
+      type: "checkbox",
+      controlKind: "checkbox" as const
+    };
+    const spanish = {
+      ...field("Spanish (SPA)"),
+      type: "checkbox",
+      controlKind: "checkbox" as const
+    };
+
+    expect(selectSavedAnswer(spanish, null, [candidate])).toBeUndefined();
+    expect(selectSavedAnswer(english, null, [candidate])?.value).toBe("No");
+  });
+
   it("serializes a direct HITL answer under a stable bounded memory key", async () => {
     const waitingField: ApplicationWaitingField = {
       fieldId: "gender-field",
