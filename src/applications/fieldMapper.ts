@@ -136,6 +136,7 @@ function fieldText(field: FormFieldDescriptor) {
     field.placeholder,
     field.autocomplete,
     field.sectionHeading,
+    field.questionText,
     field.nearbyText
   ]
     .filter(Boolean)
@@ -423,6 +424,7 @@ type LlmFieldDescriptor = Pick<
   | "repeatItemRef"
   | "repeatSectionId"
   | "sectionHeading"
+  | "questionText"
 > & {
   label?: string;
   optionDetails?: Array<{
@@ -436,7 +438,7 @@ function isPotentiallyDynamicControlLabel(field: FormFieldDescriptor) {
   // Browser-backed custom comboboxes/multiselects are commonly buttons whose
   // visible text changes to the selected answer. A contenteditable element's
   // text can itself be the answer. Their stable aria label, placeholder,
-  // name/id and section heading remain available to the mapper.
+  // name/id, question text and section heading remain available to the mapper.
   return (
     field.controlKind === "contenteditable" ||
     field.contentEditable === true ||
@@ -481,7 +483,8 @@ function llmFieldDescriptor(field: FormFieldDescriptor): LlmFieldDescriptor {
     repeatIndex: field.repeatIndex,
     repeatItemRef: field.repeatItemRef,
     repeatSectionId: field.repeatSectionId,
-    sectionHeading: field.sectionHeading
+    sectionHeading: field.sectionHeading,
+    questionText: field.questionText
   };
 }
 

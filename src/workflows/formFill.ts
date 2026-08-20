@@ -5,8 +5,14 @@ import {
   MAX_APPLICATION_PAGES,
   type ApplicationPageResult,
   type ApplicationStatus,
-  type FormFillWorkflowParams
+  type FormFillWorkflowParams,
+  type GeneratedApplicationAnswerState
 } from "../applications/types";
+import {
+  generatedOpenAnswerRequest,
+  mergeGeneratedOpenAnswers,
+  type GeneratedOpenAnswerRequest
+} from "../applications/openAnswerGenerator";
 
 type BrowserResult = ApplicationPageResult & { browserSessionId: string };
 type DurableBrowserResult = ReturnType<typeof durableBrowserResult>;
@@ -53,6 +59,15 @@ type WorkflowAgent = ChatAgent & {
   workflowProcessApplicationPage: (
     input: WorkflowBrowserInput
   ) => Promise<BrowserResult>;
+  workflowGenerateApplicationAnswers: (input: {
+    runId: string;
+    ownerName: string;
+    pageIndex: number;
+    fields: GeneratedOpenAnswerRequest[];
+    pageTitle?: string;
+    sectionHeading?: string;
+    ats?: string;
+  }) => Promise<GeneratedApplicationAnswerState>;
   workflowReleaseApplicationBrowserSession: (
     runId: string,
     sessionId: string
@@ -61,9 +76,72 @@ type WorkflowAgent = ChatAgent & {
 
 const MAX_PAGE_CYCLES = 20;
 const MAX_DURABLE_OPTIONS = 100;
+const MAX_FINAL_APPROVAL_GENERATED_ANSWERS = 12;
+const MAX_FINAL_APPROVAL_QUESTION_LENGTH = 500;
+const MAX_FINAL_APPROVAL_ANSWER_LENGTH = 1200;
 // Browser Run is launched with a ten-minute keep-alive. Human input must
 // arrive before that reusable context can be collected.
 export const INTERRUPT_TIMEOUT = "8 minutes";
+
+export type GeneratedAnswerPreview = {
+  question: string;
+  answer: string;
+};
+
+export type GeneratedAnswerPreviewProjection = {
+  previews: GeneratedAnswerPreview[];
+  omittedCount: number;
+};
+
+/** Rebuild the page-local active set from a value-free browser observation. */
+export function activeGeneratedAnswerKeysForObservation(
+  pageIndex: number,
+  fields: ApplicationPageResult["fields"],
+  generatedAnswers: GeneratedApplicationAnswerState
+) {
+  return new Set(
+    fields.flatMap((field) => {
+      if (field.mapping.valueSource !== "generated") return [];
+      const request = generatedOpenAnswerRequest(pageIndex, field);
+      const draft = request && generatedAnswers[request.stateKey];
+      return request && draft?.questionIdentity === request.questionIdentity
+        ? [request.stateKey]
+        : [];
+    })
+  );
+}
+
+/**
+ * Build the only AI-draft shape allowed to cross the final-approval boundary.
+ * Record keys and question identities are workflow-internal capabilities and
+ * must not be disclosed to the client.
+ */
+export function finalApprovalGeneratedAnswerPreviews(
+  generatedAnswers: GeneratedApplicationAnswerState,
+  activeStateKeys: Iterable<string>
+): GeneratedAnswerPreviewProjection {
+  const validPreviews = [...new Set(activeStateKeys)]
+    .flatMap((stateKey) => {
+      const draft = generatedAnswers[stateKey];
+      return draft ? [draft] : [];
+    })
+    .flatMap((draft) => {
+      const question = draft.questionText
+        .trim()
+        .slice(0, MAX_FINAL_APPROVAL_QUESTION_LENGTH);
+      const answer = draft.value
+        .trim()
+        .slice(0, MAX_FINAL_APPROVAL_ANSWER_LENGTH);
+      return question && answer ? [{ question, answer }] : [];
+    });
+  return {
+    previews: validPreviews.slice(0, MAX_FINAL_APPROVAL_GENERATED_ANSWERS),
+    omittedCount: Math.max(
+      0,
+      validPreviews.length - MAX_FINAL_APPROVAL_GENERATED_ANSWERS
+    )
+  };
+}
 
 export type BrowserRetryPhase =
   | "observe_and_fill"
@@ -342,11 +420,17 @@ export class FormFillWorkflow extends AgentWorkflow<
     let browserSessionId: string | undefined;
     let initializeBrowserSession = false;
     let answers: Record<string, string> = {};
+    let generatedAnswers: GeneratedApplicationAnswerState = {};
+    // Rebuilt from cached observe-step results during Workflow replay. Each
+    // successful observation replaces that page's set, so profile/user
+    // overrides and changed questions cannot remain in final previews.
+    const activeGeneratedAnswerKeysByPage = new Map<number, Set<string>>();
     let interruptSequence = 0;
     let retrySequence = 0;
     // Rebuilt deterministically when the workflow replays. An uncertain Add
     // action is never clicked a second time with the same observed count.
     const attemptedAddOperationKeys = new Set<string>();
+    const attemptedGeneratedAnswerKeys = new Set<string>();
 
     const complete = async (
       status: ApplicationStatus,
@@ -676,6 +760,7 @@ export class FormFillWorkflow extends AgentWorkflow<
                   browserSessionId,
                   initializeBrowserSession,
                   answers,
+                  generatedAnswers,
                   advance: false
                 })
               )
@@ -713,6 +798,77 @@ export class FormFillWorkflow extends AgentWorkflow<
         browserSessionId = observed.browserSessionId;
         initializeBrowserSession = false;
         currentUrl = observed.url;
+        activeGeneratedAnswerKeysByPage.set(
+          pageIndex,
+          activeGeneratedAnswerKeysForObservation(
+            pageIndex,
+            observed.fields,
+            generatedAnswers
+          )
+        );
+        const waitingFieldIds = new Set(
+          (observed.interruption?.fields || observed.waitingFields).map(
+            (field) => field.fieldId
+          )
+        );
+        // A broad profile mapping (for example work.description) is not itself
+        // a suitable answer to a custom narrative prompt. Eligibility is
+        // determined from the actual waiting question below, so include every
+        // waiting field and let the fail-closed generation policy decide.
+        const generationRequests = observed.fields
+          .filter((field) => waitingFieldIds.has(field.descriptor.fieldId))
+          .flatMap((field) => {
+            const request = generatedOpenAnswerRequest(pageIndex, field);
+            if (!request) return [];
+            const attemptKey = `${request.stateKey}:${request.questionIdentity}`;
+            const existing = generatedAnswers[request.stateKey];
+            return attemptedGeneratedAnswerKeys.has(attemptKey) ||
+              existing?.questionIdentity === request.questionIdentity
+              ? []
+              : [request];
+          })
+          .slice(0, 18);
+        if (generationRequests.length > 0) {
+          let delta: GeneratedApplicationAnswerState = {};
+          try {
+            delta = (await step.do(
+              `generate-open-answers-${pageIndex}-${cycle}`,
+              { retries: { limit: 0, delay: "1 second" } },
+              () =>
+                (
+                  this.agent as unknown as WorkflowAgent
+                ).workflowGenerateApplicationAnswers({
+                  runId: input.runId,
+                  ownerName: input.ownerName,
+                  pageIndex,
+                  fields: generationRequests,
+                  pageTitle: observed.title,
+                  ats: observed.ats
+                })
+            )) as GeneratedApplicationAnswerState;
+          } catch {
+            // Generation is advisory. A provider outage falls through to the
+            // readable HITL questions without retrying or blocking Browser Run.
+          }
+          for (const request of generationRequests) {
+            attemptedGeneratedAnswerKeys.add(
+              `${request.stateKey}:${request.questionIdentity}`
+            );
+          }
+          const nextGeneratedAnswers = mergeGeneratedOpenAnswers(
+            generatedAnswers,
+            delta
+          );
+          if (nextGeneratedAnswers !== generatedAnswers) {
+            generatedAnswers = nextGeneratedAnswers;
+            await this.agent.workflowUpdateApplication(input.runId, {
+              status: "running",
+              message:
+                "Drafting resume-grounded answers for open application questions."
+            });
+            continue;
+          }
+        }
         await this.agent.workflowRecordApplicationPage(input.runId, observed);
         await this.reportProgress({
           step: `page-${pageIndex + 1}`,
@@ -883,6 +1039,7 @@ export class FormFillWorkflow extends AgentWorkflow<
                     pageIndex,
                     browserSessionId,
                     answers,
+                    generatedAnswers,
                     advance: true,
                     ...approvalContext(observed)
                   })
@@ -918,6 +1075,15 @@ export class FormFillWorkflow extends AgentWorkflow<
 
         if (observed.nextAction.kind === "submit") {
           const context = approvalContext(observed);
+          const activeGeneratedAnswerKeys = [
+            ...activeGeneratedAnswerKeysByPage.entries()
+          ]
+            .sort(([leftPage], [rightPage]) => leftPage - rightPage)
+            .flatMap(([, stateKeys]) => [...stateKeys]);
+          const generatedAnswerPreview = finalApprovalGeneratedAnswerPreviews(
+            generatedAnswers,
+            activeGeneratedAnswerKeys
+          );
           let interruptId: string;
           try {
             interruptId = await createInterrupt(
@@ -925,6 +1091,9 @@ export class FormFillWorkflow extends AgentWorkflow<
               {
                 pageIndex,
                 action: observed.nextAction,
+                generatedAnswerPreviews: generatedAnswerPreview.previews,
+                generatedAnswerPreviewOmittedCount:
+                  generatedAnswerPreview.omittedCount,
                 fingerprint: observed.fingerprint,
                 url: context.expectedUrl,
                 origin: context.expectedOrigin
@@ -1001,6 +1170,7 @@ export class FormFillWorkflow extends AgentWorkflow<
                     pageIndex,
                     browserSessionId,
                     answers,
+                    generatedAnswers,
                     submitApproved: true,
                     approvalToken,
                     approvalInterruptId: interruptId,
@@ -1100,6 +1270,7 @@ export class FormFillWorkflow extends AgentWorkflow<
                   pageIndex,
                   browserSessionId,
                   answers,
+                  generatedAnswers,
                   advance: true,
                   ...approvalContext(observed)
                 })

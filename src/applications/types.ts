@@ -156,6 +156,7 @@ export type FormFieldDescriptor = {
   ariaLabel?: string;
   placeholder?: string;
   autocomplete?: string;
+  maxLength?: number;
   required: boolean;
   options?: string[];
   optionDetails?: FormOptionDescriptor[];
@@ -170,6 +171,8 @@ export type FormFieldDescriptor = {
   contentEditable?: boolean;
   selectedValues?: string[];
   sectionHeading?: string;
+  /** Value-free question prompt shared by one or more controls. */
+  questionText?: string;
   nearbyText?: string;
   currentValue?: string;
   locatorHint: string;
@@ -212,7 +215,7 @@ export type FieldMapping = {
   confidence: number;
   requiresUser: boolean;
   sensitive: boolean;
-  valueSource: "profile" | "saved_answer" | "missing";
+  valueSource: "profile" | "saved_answer" | "generated" | "missing";
   evidence: string[];
 };
 
@@ -245,6 +248,18 @@ export type ResolvedField = {
   mapping: FieldMapping;
   value?: string;
 };
+
+/** Ephemeral, run-scoped AI draft. It is never treated as user-confirmed. */
+export type GeneratedApplicationAnswerDraft = {
+  value: string;
+  questionText: string;
+  questionIdentity: string;
+};
+
+export type GeneratedApplicationAnswerState = Record<
+  string,
+  GeneratedApplicationAnswerDraft
+>;
 
 export type ApplicationWaitingField = {
   fieldId: string;

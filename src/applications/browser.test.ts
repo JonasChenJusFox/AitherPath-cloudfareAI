@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   assertExpectedBrowserAction,
   canShadowClick,
@@ -21,6 +21,7 @@ import {
   sameApplicationAction,
   scopeRepeatableAction,
   selectApplicationPageUrl,
+  setNativeCheckedWithFallback,
   shouldFillResolvedField,
   stableFieldId,
   structuralFingerprintFields,
@@ -69,6 +70,18 @@ const repeatableProfile = {
 } satisfies ApplicantProfile;
 
 describe("application browser safety", () => {
+  it("forces an exact native checkbox only after normal actionability fails", async () => {
+    const setChecked = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("intercepted"))
+      .mockResolvedValueOnce(undefined);
+
+    await setNativeCheckedWithFallback({ setChecked }, true);
+
+    expect(setChecked).toHaveBeenNthCalledWith(1, true);
+    expect(setChecked).toHaveBeenNthCalledWith(2, true, { force: true });
+  });
+
   it("resolves a language matrix checkbox without creating a HITL question", () => {
     const descriptor = {
       fieldId: "language-vie",
@@ -76,7 +89,8 @@ describe("application browser safety", () => {
       type: "checkbox",
       controlKind: "checkbox" as const,
       label: "Vietnamese (VIE)",
-      nearbyText: "Vietnamese (VIE) Language Skill(s) (Check all that apply)",
+      questionText: "Language Skill(s) (Check all that apply)",
+      nearbyText: "Vietnamese (VIE)",
       required: true,
       locatorHint: "#language-vie"
     };
@@ -104,8 +118,9 @@ describe("application browser safety", () => {
     ).toMatchObject({ checked: true, reason: "boolean-value" });
   });
 
-  it("keeps stable field IDs unchanged when a value-free group prompt is added", () => {
+  it("keeps stable IDs but invalidates approval structure when a question is added", () => {
     const descriptor = {
+      fieldId: "language-vie",
       tag: "input" as const,
       type: "checkbox",
       name: "cards[test][field0]",
@@ -113,14 +128,76 @@ describe("application browser safety", () => {
       required: true,
       locatorHint: "input[name='cards[test][field0]']"
     };
-    const descriptorWithNearbyText = {
+    const descriptorWithQuestionText = {
       ...descriptor,
-      nearbyText: "Vietnamese (VIE) Language Skill(s) (Check all that apply)"
+      questionText: "Language Skill(s) (Check all that apply)"
     };
 
     expect(stableFieldId(descriptor)).toBe(
-      stableFieldId(descriptorWithNearbyText)
+      stableFieldId(descriptorWithQuestionText)
     );
+    expect(structuralFingerprintFields([descriptor])).not.toEqual(
+      structuralFingerprintFields([descriptorWithQuestionText])
+    );
+  });
+
+  it("normalizes question text before binding it to approval structure", () => {
+    const descriptor: FormFieldDescriptor = {
+      fieldId: "project",
+      tag: "textarea",
+      name: "cards[test][field1]",
+      questionText: "Describe your MOST impactful project.",
+      required: true,
+      locatorHint: 'textarea[name="cards[test][field1]"]'
+    };
+
+    expect(
+      structuralFingerprintFields([
+        {
+          ...descriptor,
+          questionText: "  describe   your most impactful project.  "
+        }
+      ])
+    ).toEqual(structuralFingerprintFields([descriptor]));
+    expect(
+      structuralFingerprintFields([
+        { ...descriptor, questionText: "Describe a different project." }
+      ])
+    ).not.toEqual(structuralFingerprintFields([descriptor]));
+  });
+
+  it("shows a Lever question instead of its raw cards field name", () => {
+    const questionText = "Preferred Name | What would you like us to call you?";
+    const descriptor: FormFieldDescriptor = {
+      fieldId: "preferred-name",
+      tag: "input",
+      type: "text",
+      name: "cards[a69a985a-eae9-4c14-90fb-b5a4b891523e][field1]",
+      questionText,
+      placeholder: "Type your response",
+      required: true,
+      locatorHint:
+        'input[name="cards[a69a985a-eae9-4c14-90fb-b5a4b891523e][field1]"]'
+    };
+    const resolved = resolveApplicationField(
+      descriptor,
+      {
+        fieldId: descriptor.fieldId,
+        canonicalKey: null,
+        confidence: 0,
+        requiresUser: true,
+        sensitive: false,
+        valueSource: "missing",
+        evidence: ["No safe mapping"]
+      },
+      undefined,
+      undefined
+    );
+
+    const waiting = waitingFieldFor(resolved);
+    expect(waiting?.label).toBe(questionText);
+    expect(waiting?.question).toContain(questionText);
+    expect(JSON.stringify(waiting)).not.toContain("cards[");
   });
 
   it("detects supported ATS hosts", () => {
@@ -697,7 +774,7 @@ describe("application browser safety", () => {
     expect(waitingFieldFor(resolved)).toBeNull();
   });
 
-  it("applies current answer then profile then historical-answer priority", () => {
+  it("applies current, generated, broad profile, then historical priority", () => {
     const descriptor = {
       fieldId: "field-school",
       tag: "input" as const,
@@ -721,7 +798,8 @@ describe("application browser safety", () => {
         mapping,
         "Current answer university",
         "Resume university",
-        "Historical university"
+        "Historical university",
+        "Generated university"
       ).value
     ).toBe("Current answer university");
     expect(
@@ -748,6 +826,134 @@ describe("application browser safety", () => {
       value: "Historical university",
       mapping: { valueSource: "saved_answer" }
     });
+    expect(
+      resolveApplicationField(
+        descriptor,
+        { ...mapping, canonicalKey: null, requiresUser: true },
+        undefined,
+        undefined,
+        undefined,
+        "Resume-grounded generated draft"
+      )
+    ).toMatchObject({
+      value: "Resume-grounded generated draft",
+      mapping: {
+        confidence: 0.9,
+        requiresUser: false,
+        valueSource: "generated"
+      }
+    });
+    expect(
+      resolveApplicationField(
+        descriptor,
+        { ...mapping, canonicalKey: null, requiresUser: true },
+        undefined,
+        undefined,
+        "A newly retrieved historical answer",
+        "The write-once generated draft"
+      )
+    ).toMatchObject({
+      value: "The write-once generated draft",
+      mapping: { valueSource: "generated" }
+    });
+  });
+
+  it("uses a generated narrative instead of a broad mapped profile value", () => {
+    const descriptor = {
+      fieldId: "field-work-narrative",
+      tag: "textarea" as const,
+      controlKind: "textarea" as const,
+      questionText: "Describe your work experience and its impact.",
+      required: true,
+      locatorHint: "#work-narrative"
+    };
+    const resolved = resolveApplicationField(
+      descriptor,
+      {
+        fieldId: descriptor.fieldId,
+        canonicalKey: "work.description",
+        confidence: 0.94,
+        requiresUser: false,
+        sensitive: false,
+        valueSource: "profile",
+        evidence: []
+      },
+      undefined,
+      "Built APIs.",
+      "Historical narrative.",
+      "I built reliable APIs and connected that work to measurable product impact."
+    );
+
+    expect(resolved).toMatchObject({
+      value:
+        "I built reliable APIs and connected that work to measurable product impact.",
+      mapping: { valueSource: "generated", requiresUser: false }
+    });
+    expect(shouldFillResolvedField(resolved)).toBe(true);
+    expect(waitingFieldFor(resolved)).toBeNull();
+  });
+
+  it("keeps an explicit permanent sensitive profile value ahead of generated text", () => {
+    const resolved = resolveApplicationField(
+      {
+        fieldId: "authorization",
+        tag: "select",
+        controlKind: "native_select",
+        label: "Are you authorized to work?",
+        required: true,
+        options: ["Yes", "No"],
+        locatorHint: "#authorization"
+      },
+      {
+        fieldId: "authorization",
+        canonicalKey: "work.authorization",
+        confidence: 0.99,
+        requiresUser: true,
+        sensitive: true,
+        valueSource: "profile",
+        evidence: []
+      },
+      undefined,
+      "Yes",
+      undefined,
+      "No"
+    );
+
+    expect(resolved).toMatchObject({
+      value: "Yes",
+      mapping: { valueSource: "profile", requiresUser: false }
+    });
+  });
+
+  it("fills a safe generated open answer without saving it as user-confirmed", () => {
+    const resolved = resolveApplicationField(
+      {
+        fieldId: "field-project",
+        tag: "textarea",
+        controlKind: "textarea",
+        questionText: "Describe the most impactful project you built.",
+        required: true,
+        locatorHint: "#project"
+      },
+      {
+        fieldId: "field-project",
+        canonicalKey: null,
+        confidence: 0,
+        requiresUser: true,
+        sensitive: false,
+        valueSource: "missing",
+        evidence: []
+      },
+      undefined,
+      undefined,
+      undefined,
+      "I built a durable queue monitoring service with TypeScript."
+    );
+
+    expect(shouldFillResolvedField(resolved)).toBe(true);
+    expect(isCustomScreeningField(resolved)).toBe(false);
+    expect(waitingFieldFor(resolved)).toBeNull();
+    expect(resolved.mapping.valueSource).toBe("generated");
   });
 
   it("auto-fills an explicitly stored sensitive profile value", () => {

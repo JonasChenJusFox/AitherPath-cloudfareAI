@@ -27,19 +27,29 @@ describe("application field mapper", () => {
     ).toBe("contact.email");
   });
 
-  it("maps Lever language checkboxes before abbreviations can collide", async () => {
-    const languageFields = ["English (ENG)", "Telugu (TEL)", "Polish"].map(
-      (label, index) =>
-        field({
-          fieldId: `language-${index}`,
-          tag: "input",
-          type: "checkbox",
-          controlKind: "checkbox",
-          name: "cards[test][field0]",
-          label,
-          nearbyText: `${label} Language Skill(s) (Check all that apply)`,
-          required: true
-        })
+  it("maps exact Lever language labels from the shared question prompt", async () => {
+    const languageFields = [
+      "Cantonese (CANT)",
+      "Mandarin (MAN)",
+      "Bengali (BNE)",
+      "American Sign Language (ASL)",
+      "British Sign Language (BSL)",
+      "Telugu (TEL)",
+      "Polish",
+      "Choose not to disclose",
+      "Other"
+    ].map((label, index) =>
+      field({
+        fieldId: `language-${index}`,
+        tag: "input",
+        type: "checkbox",
+        controlKind: "checkbox",
+        name: "cards[test][field0]",
+        label,
+        questionText: "Language Skill(s) (Check all that apply)",
+        nearbyText: label,
+        required: true
+      })
     );
 
     const mappings = await mapFormFields({} as Env, languageFields);
@@ -52,7 +62,7 @@ describe("application field mapper", () => {
           mapping.valueSource === "profile"
       )
     ).toBe(true);
-    expect(mappings[1]?.evidence.join(" ")).toMatch(/tel/i);
+    expect(mappings[5]?.evidence.join(" ")).toMatch(/tel/i);
     expect(
       deterministicFieldMapping(
         field({ type: "tel", label: "Telephone number" })
@@ -220,6 +230,7 @@ describe("application field mapper", () => {
         currentValue: "PRIVATE_CURRENT_VALUE",
         selectedValues: ["PRIVATE_SELECTED_VALUE"],
         checked: true,
+        questionText: "Which development environment do you prefer?",
         nearbyText: "PRIVATE_NEARBY_TEXT",
         locatorHint: "#PRIVATE_LOCATOR",
         locatorIndex: 41,
@@ -274,7 +285,8 @@ describe("application field mapper", () => {
       repeatIndex: 1,
       repeatItemRef: "experience-item-1",
       repeatSectionId: "repeat-experience",
-      sectionHeading: "Work history"
+      sectionHeading: "Work history",
+      questionText: "Which development environment do you prefer?"
     });
     expect(userPayload.fields[0].optionDetails).toEqual([
       { label: "VS Code", value: "vscode", disabled: false },

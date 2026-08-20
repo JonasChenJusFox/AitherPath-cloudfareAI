@@ -34,6 +34,7 @@ const QUESTION_STOP_WORDS = new Set([
 export function applicationQuestionText(field: FormFieldDescriptor) {
   return [
     field.sectionHeading,
+    field.questionText,
     field.label,
     field.ariaLabel,
     field.placeholder,

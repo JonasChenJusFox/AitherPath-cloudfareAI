@@ -161,7 +161,7 @@ function targetFromLabel(label: string) {
 }
 
 function isLeverLanguageGroup(field: Partial<FormFieldDescriptor>) {
-  const groupText = [field.sectionHeading, field.nearbyText]
+  const groupText = [field.questionText, field.sectionHeading, field.nearbyText]
     .filter(Boolean)
     .join(" ");
   return LEVER_LANGUAGE_GROUP.test(groupText);

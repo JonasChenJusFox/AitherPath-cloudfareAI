@@ -1,6 +1,9 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
-import type { ApplicationPageResult } from "../applications/types";
+import type {
+  ApplicationPageResult,
+  GeneratedApplicationAnswerState
+} from "../applications/types";
 
 vi.mock("agents/workflows", () => ({
   AgentWorkflow: class {}
@@ -8,9 +11,11 @@ vi.mock("agents/workflows", () => ({
 
 import {
   INTERRUPT_TIMEOUT,
+  activeGeneratedAnswerKeysForObservation,
   approvalContext,
   browserActionMayHaveActed,
   classifyBrowserRetryError,
+  finalApprovalGeneratedAnswerPreviews,
   hasConfirmedSubmission,
   isSamePageStructuralAction,
   isApprovalContextMismatch,
@@ -341,6 +346,172 @@ describe("form-fill repeatable-section durability regression", () => {
   });
 });
 
+describe("form-fill generated-answer durability regression", () => {
+  it("keeps AI drafts separate, write-once, and available to every browser action", () => {
+    const source = readFileSync(
+      new URL("./formFill.ts", import.meta.url),
+      "utf8"
+    );
+
+    expect(source).toContain(
+      "let generatedAnswers: GeneratedApplicationAnswerState = {}"
+    );
+    expect(source).toContain("mergeGeneratedOpenAnswers(");
+    expect(source).toContain("workflowGenerateApplicationAnswers({");
+    expect(source.match(/generatedAnswers,/g)?.length).toBeGreaterThanOrEqual(
+      4
+    );
+    expect(source.indexOf("workflowGenerateApplicationAnswers({")).toBeLessThan(
+      source.indexOf('createInterrupt(\n              "questions"')
+    );
+    const generationCandidates = source.slice(
+      source.indexOf("const generationRequests"),
+      source.indexOf("if (generationRequests.length > 0)")
+    );
+    expect(generationCandidates).toContain(
+      "waitingFieldIds.has(field.descriptor.fieldId)"
+    );
+    expect(generationCandidates).toContain("generatedOpenAnswerRequest(");
+    expect(generationCandidates).not.toContain(
+      'field.mapping.valueSource === "missing"'
+    );
+    const saveCall = source.slice(
+      source.indexOf("workflowSaveApplicationAnswers("),
+      source.indexOf("workflowSaveApplicationAnswers(") + 300
+    );
+    expect(saveCall).toContain("answer.payload.answers");
+    expect(saveCall).not.toContain("generatedAnswers");
+  });
+
+  it("builds a bounded preview without exposing workflow identities or keys", () => {
+    const generatedAnswers = Object.fromEntries(
+      Array.from({ length: 14 }, (_, index) => [
+        `${index}:private-field-id`,
+        {
+          value: ` ${"a".repeat(1_300)} `,
+          questionText: ` ${"q".repeat(600)} `,
+          questionIdentity: `internal-question-identity-${index}`,
+          fieldId: `private-field-id-${index}`
+        }
+      ])
+    ) as unknown as GeneratedApplicationAnswerState;
+
+    const projection = finalApprovalGeneratedAnswerPreviews(
+      generatedAnswers,
+      Object.keys(generatedAnswers)
+    );
+    const previews = projection.previews;
+
+    expect(previews).toHaveLength(12);
+    expect(projection.omittedCount).toBe(2);
+    expect(previews[0]).toEqual({
+      question: "q".repeat(500),
+      answer: "a".repeat(1_200)
+    });
+    expect(Object.keys(previews[0] || {}).sort()).toEqual([
+      "answer",
+      "question"
+    ]);
+    expect(JSON.stringify(previews)).not.toContain("private-field-id");
+    expect(JSON.stringify(previews)).not.toContain("question-identity");
+  });
+
+  it("projects only identity-matched drafts actually used by the observation", () => {
+    const generatedAnswers: GeneratedApplicationAnswerState = {
+      "2:active": {
+        value: "Active generated answer",
+        questionText: "Describe your relevant experience.",
+        questionIdentity: "describe your relevant experience."
+      },
+      "2:overridden": {
+        value: "Must not be previewed",
+        questionText: "Describe a project.",
+        questionIdentity: "describe a project."
+      },
+      "2:stale": {
+        value: "Old answer",
+        questionText: "Old question",
+        questionIdentity: "old question"
+      }
+    };
+    const baseMapping = {
+      canonicalKey: null,
+      confidence: 0.9,
+      requiresUser: false,
+      sensitive: false,
+      evidence: []
+    };
+    const fields = [
+      {
+        descriptor: {
+          fieldId: "active",
+          tag: "textarea" as const,
+          controlKind: "textarea" as const,
+          questionText: "Describe your relevant experience.",
+          required: true,
+          locatorHint: "#active"
+        },
+        mapping: {
+          ...baseMapping,
+          fieldId: "active",
+          valueSource: "generated" as const
+        }
+      },
+      {
+        descriptor: {
+          fieldId: "overridden",
+          tag: "textarea" as const,
+          controlKind: "textarea" as const,
+          questionText: "Describe a project.",
+          required: true,
+          locatorHint: "#overridden"
+        },
+        mapping: {
+          ...baseMapping,
+          fieldId: "overridden",
+          valueSource: "profile" as const
+        }
+      },
+      {
+        descriptor: {
+          fieldId: "stale",
+          tag: "textarea" as const,
+          controlKind: "textarea" as const,
+          questionText: "New question",
+          required: true,
+          locatorHint: "#stale"
+        },
+        mapping: {
+          ...baseMapping,
+          fieldId: "stale",
+          valueSource: "generated" as const
+        }
+      }
+    ] as ApplicationPageResult["fields"];
+
+    const active = activeGeneratedAnswerKeysForObservation(
+      2,
+      fields,
+      generatedAnswers
+    );
+    const projection = finalApprovalGeneratedAnswerPreviews(
+      generatedAnswers,
+      active
+    );
+
+    expect([...active]).toEqual(["2:active"]);
+    expect(projection).toEqual({
+      previews: [
+        {
+          question: "Describe your relevant experience.",
+          answer: "Active generated answer"
+        }
+      ],
+      omittedCount: 0
+    });
+  });
+});
+
 describe("form-fill final-approval checkpoint regression", () => {
   it("persists the checkpoint and waiting state before minting its one-time token", () => {
     const source = readFileSync(
@@ -367,5 +538,11 @@ describe("form-fill final-approval checkpoint regression", () => {
     );
     expect(branch).toContain('retries: { limit: 0, delay: "1 second" }');
     expect(branch).toContain("approvalInterruptId: interruptId");
+    expect(branch).toContain(
+      "generatedAnswerPreviews: generatedAnswerPreview.previews"
+    );
+    expect(branch).toContain(
+      "generatedAnswerPreviewOmittedCount:\n                  generatedAnswerPreview.omittedCount"
+    );
   });
 });

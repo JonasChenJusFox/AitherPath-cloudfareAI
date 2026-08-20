@@ -49,7 +49,8 @@ function checkbox(label: string): FormFieldDescriptor {
     controlKind: "checkbox",
     name: "cards[test][field0]",
     label,
-    nearbyText: `${label} ${LEVER_GROUP}`,
+    questionText: LEVER_GROUP,
+    nearbyText: label,
     required: true,
     locatorHint: `input[data-label="${label}"]`
   };
@@ -226,6 +227,7 @@ describe("ATS natural-language matrix", () => {
     expect(
       languageMatrixTarget({
         ...checkbox("Other"),
+        questionText: "How did you hear about us?",
         sectionHeading: "How did you hear about us?",
         nearbyText: "Other How did you hear about us?"
       })

@@ -16,6 +16,7 @@ type InterruptStatus =
 type WaitingField = {
   fieldId: string;
   label: string;
+  question?: string;
   reason?: string;
   inputType?:
     | "text"
@@ -42,6 +43,11 @@ type RetryErrorCategory =
   | "navigation"
   | "unknown";
 
+export type GeneratedAnswerPreview = {
+  question: string;
+  answer: string;
+};
+
 type ApplicationInterrupt = {
   interruptId: string;
   kind?: string;
@@ -59,6 +65,8 @@ type ApplicationInterrupt = {
     retryAttempt?: number;
     errorCode?: string;
     errorCategory?: RetryErrorCategory;
+    generatedAnswerPreviews?: GeneratedAnswerPreview[];
+    generatedAnswerPreviewOmittedCount?: number;
   };
 };
 
@@ -121,10 +129,45 @@ async function requestData<T>(path: string, init?: RequestInit): Promise<T> {
   return payload.data;
 }
 
-function latestWaitingFields(application: ApplicationDetail) {
+function isMachineApplicationLabel(value?: string) {
+  return /^(?:cards|questions?)\[[^\]]+\](?:\[[^\]]+\])+$/i.test(
+    value?.trim() || ""
+  );
+}
+
+export function latestWaitingFields(application: ApplicationDetail) {
   const payload = application.interrupt?.payload;
   const interruptFields = payload?.waitingFields || payload?.fields;
-  if (interruptFields?.length) return interruptFields;
+  const latestPageFields =
+    [...(application.pages || [])]
+      .sort((a, b) => (b.pageIndex || 0) - (a.pageIndex || 0))[0]
+      ?.waitingFields?.filter((field) => field.fieldId !== "human:challenge") ||
+    [];
+  if (interruptFields?.length) {
+    const pageFieldsById = new Map(
+      latestPageFields.map((field) => [field.fieldId, field])
+    );
+    return interruptFields.map((field) => {
+      const pageField = pageFieldsById.get(field.fieldId);
+      const question = field.question || pageField?.question;
+      const unsafeOrGenericLabel =
+        isMachineApplicationLabel(field.label) ||
+        field.label.trim() === "Application question";
+      const recoveredLabel =
+        question ||
+        (pageField && !isMachineApplicationLabel(pageField.label)
+          ? pageField.label
+          : undefined);
+      return {
+        ...pageField,
+        ...field,
+        ...(question ? { question } : {}),
+        label: unsafeOrGenericLabel
+          ? recoveredLabel || "Application question"
+          : field.label
+      };
+    });
+  }
   if (payload?.fieldId && (payload.question || payload.label)) {
     return [
       {
@@ -134,12 +177,7 @@ function latestWaitingFields(application: ApplicationDetail) {
       }
     ];
   }
-  return (
-    [...(application.pages || [])]
-      .sort((a, b) => (b.pageIndex || 0) - (a.pageIndex || 0))[0]
-      ?.waitingFields?.filter((field) => field.fieldId !== "human:challenge") ||
-    []
-  );
+  return latestPageFields;
 }
 
 function interruptBody(application: ApplicationDetail) {
@@ -171,6 +209,43 @@ export function retryGuidance(
     default:
       return "Retry will reuse the checkpoint browser session when possible. Only an unavailable session is safely replaced and reopened from the saved draft.";
   }
+}
+
+export function GeneratedAnswerPreviewList({
+  previews,
+  omittedCount = 0
+}: {
+  previews: readonly GeneratedAnswerPreview[];
+  omittedCount?: number;
+}) {
+  if (previews.length === 0) return null;
+  return (
+    <section
+      className="application-generated-answer-previews"
+      aria-label="AI-generated answer previews"
+    >
+      <strong>AI-generated answers to review</strong>
+      <p>
+        These read-only drafts were generated from your profile. Check the
+        drafts shown below before approving the external submission.
+      </p>
+      <dl>
+        {previews.map((preview, index) => (
+          <div key={index}>
+            <dt>{preview.question}</dt>
+            <dd>{preview.answer}</dd>
+          </div>
+        ))}
+      </dl>
+      {omittedCount > 0 && (
+        <p className="application-safety-note">
+          {omittedCount} additional AI-generated answer
+          {omittedCount === 1 ? " is" : "s are"} not shown in this panel. Open
+          Live View to review the complete form before approving.
+        </p>
+      )}
+    </section>
+  );
 }
 
 export function ApplicationInterruptPanel({ enabled }: { enabled: boolean }) {
@@ -528,6 +603,16 @@ export function ApplicationInterruptPanel({ enabled }: { enabled: boolean }) {
 
               {status === "waiting_for_approval" && (
                 <div className="application-approval-actions">
+                  <GeneratedAnswerPreviewList
+                    previews={
+                      application.interrupt?.payload?.generatedAnswerPreviews ||
+                      []
+                    }
+                    omittedCount={
+                      application.interrupt?.payload
+                        ?.generatedAnswerPreviewOmittedCount || 0
+                    }
+                  />
                   <p>
                     Review the application in Live View if needed. Submitting is
                     an external action and happens only after this approval.

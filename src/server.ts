@@ -74,13 +74,22 @@ import {
   processApplicationPage,
   releaseApplicationBrowserSession
 } from "./applications/browser";
+import {
+  generateOpenApplicationAnswers,
+  generatedOpenAnswerDelta,
+  generatedOpenAnswerKey,
+  openAnswerQuestionIdentity,
+  type GeneratedOpenAnswerRequest
+} from "./applications/openAnswerGenerator";
 import type {
+  ApplicantProfile,
   ApplicationPageResult,
   ApplicationRun,
   ApplicationStatus,
   ApplicationWaitingField,
   CanonicalProfileKey,
-  FormFillWorkflowParams
+  FormFillWorkflowParams,
+  GeneratedApplicationAnswerState
 } from "./applications/types";
 import {
   APPLY_SCORE_THRESHOLD,
@@ -997,13 +1006,27 @@ export class ChatAgent extends AIChatAgent<Env> {
           if (!candidate || typeof candidate !== "object") return [];
           const field = candidate as Record<string, unknown>;
           if (typeof field.fieldId !== "string") return [];
+          const question =
+            typeof field.question === "string"
+              ? field.question.slice(0, 1000)
+              : undefined;
+          const rawLabel =
+            typeof field.label === "string" ? field.label.slice(0, 500) : "";
+          // Lever names custom questions with internal capabilities such as
+          // cards[uuid][field0]. They are useful for locating a control but
+          // are not a user-facing label and must never leak into HITL UI.
+          const machineLabel =
+            /^(?:cards|questions?)\[[^\]]+\](?:\[[^\]]+\])+$/i.test(
+              rawLabel.trim()
+            );
           return [
             {
               fieldId: field.fieldId.slice(0, 200),
               label:
-                typeof field.label === "string"
-                  ? field.label.slice(0, 500)
-                  : "Application question",
+                !rawLabel || machineLabel
+                  ? question || "Application question"
+                  : rawLabel,
+              question,
               reason:
                 typeof field.reason === "string"
                   ? field.reason.slice(0, 500)
@@ -1078,6 +1101,33 @@ export class ChatAgent extends AIChatAgent<Env> {
         payload.action && typeof payload.action === "object"
           ? (payload.action as Record<string, unknown>)
           : undefined;
+      // Final approval is the sole client-visible exception for generated
+      // drafts. Rebuild every entry from a strict question/answer allowlist so
+      // workflow state keys, field IDs, identities, and injected properties
+      // cannot cross the persistence/API boundary.
+      const generatedAnswerPreviews = Array.isArray(
+        payload.generatedAnswerPreviews
+      )
+        ? payload.generatedAnswerPreviews.slice(0, 12).flatMap((candidate) => {
+            if (!candidate || typeof candidate !== "object") return [];
+            const preview = candidate as Record<string, unknown>;
+            const question =
+              typeof preview.question === "string"
+                ? preview.question.trim().slice(0, 500)
+                : "";
+            const answer =
+              typeof preview.answer === "string"
+                ? preview.answer.trim().slice(0, 1200)
+                : "";
+            return question && answer ? [{ question, answer }] : [];
+          })
+        : [];
+      const generatedAnswerPreviewOmittedCount =
+        typeof payload.generatedAnswerPreviewOmittedCount === "number" &&
+        Number.isSafeInteger(payload.generatedAnswerPreviewOmittedCount) &&
+        payload.generatedAnswerPreviewOmittedCount > 0
+          ? Math.min(payload.generatedAnswerPreviewOmittedCount, 1_000)
+          : 0;
       return {
         pageIndex,
         action: action
@@ -1088,7 +1138,13 @@ export class ChatAgent extends AIChatAgent<Env> {
                   ? action.label.slice(0, 300)
                   : undefined
             }
-          : undefined
+          : undefined,
+        ...(generatedAnswerPreviews.length > 0
+          ? { generatedAnswerPreviews }
+          : {}),
+        ...(generatedAnswerPreviewOmittedCount > 0
+          ? { generatedAnswerPreviewOmittedCount }
+          : {})
       };
     }
     return {};
@@ -3882,24 +3938,10 @@ If there is no durable profile fact, return an empty memories array.`,
     return candidate;
   }
 
-  async workflowProcessApplicationPage(input: {
-    runId: string;
-    ownerName: string;
-    url: string;
-    pageIndex: number;
-    browserSessionId?: string;
-    initializeBrowserSession?: boolean;
-    answers?: Record<string, string>;
-    advance?: boolean;
-    submitApproved?: boolean;
-    approvalToken?: string;
-    approvalInterruptId?: string;
-    expectedUrl?: string;
-    expectedOrigin?: string;
-    expectedFingerprint?: string;
-    expectedAction?: ApplicationPageResult["nextAction"];
-  }) {
-    const applicationRun = this.applicationRow(input.runId);
+  private async applicationWorkflowProfile(
+    ownerName: string,
+    applicationRun: ApplicationRun | null
+  ): Promise<ApplicantProfile> {
     const isDemo =
       applicationRun?.jobUrl ===
       "https://workinghelper.com/demo/application-form";
@@ -3908,6 +3950,7 @@ If there is no durable profile fact, return an empty memories array.`,
           name: "AitherPath Demo Applicant",
           email: "demo@example.com",
           location: "New York, NY",
+          naturalLanguages: [],
           skills: [
             { name: "TypeScript" },
             { name: "Cloudflare Workers" },
@@ -3956,6 +3999,58 @@ If there is no durable profile fact, return an empty memories array.`,
         "Resume language analysis is unavailable. Re-upload the resume and start a fresh Auto Apply draft."
       );
     }
+
+    const memoryAgent = this.env.ChatAgent.get(
+      this.env.ChatAgent.idFromName(`memory:${ownerName}`)
+    );
+    const memoryUrl = new URL(
+      "https://workinghelper.com/internal/week3/memory"
+    );
+    for (const key of APPLICANT_PROFILE_MEMORY_KEYS) {
+      memoryUrl.searchParams.append("key", key);
+    }
+    const memoryResponse = await memoryAgent.fetch(
+      new Request(memoryUrl, {
+        headers: { "X-WorkingHelper-Internal": "week3" }
+      })
+    );
+    const memoryPayload = await memoryResponse.json<{
+      data?: { memories?: MemoryEntry[] };
+    }>();
+    const profile = buildApplicantProfile(
+      resume,
+      isDemo ? [] : memoryPayload.data?.memories || [],
+      isDemo ? undefined : this.getResumeFileLocal()
+    );
+    if (isDemo) {
+      profile.work.authorization = "Yes";
+      profile.work.requiresSponsorship = "No";
+      profile.work.remotePreference = "Remote";
+      profile.work.availableDate = "2026-09-01";
+      profile.preferences.favoriteProgrammingLanguage = "TypeScript";
+    }
+    return profile;
+  }
+
+  async workflowProcessApplicationPage(input: {
+    runId: string;
+    ownerName: string;
+    url: string;
+    pageIndex: number;
+    browserSessionId?: string;
+    initializeBrowserSession?: boolean;
+    answers?: Record<string, string>;
+    generatedAnswers?: GeneratedApplicationAnswerState;
+    advance?: boolean;
+    submitApproved?: boolean;
+    approvalToken?: string;
+    approvalInterruptId?: string;
+    expectedUrl?: string;
+    expectedOrigin?: string;
+    expectedFingerprint?: string;
+    expectedAction?: ApplicationPageResult["nextAction"];
+  }) {
+    const applicationRun = this.applicationRow(input.runId);
     if (input.submitApproved) {
       const run = this.sql<{
         approval_token: string | null;
@@ -3984,36 +4079,53 @@ If there is no durable profile fact, return an empty memories array.`,
         throw new Error("Final submission has not been explicitly approved.");
       }
     }
-    const memoryAgent = this.env.ChatAgent.get(
-      this.env.ChatAgent.idFromName(`memory:${input.ownerName}`)
+    const profile = await this.applicationWorkflowProfile(
+      input.ownerName,
+      applicationRun
     );
-    const memoryUrl = new URL(
-      "https://workinghelper.com/internal/week3/memory"
-    );
-    for (const key of APPLICANT_PROFILE_MEMORY_KEYS) {
-      memoryUrl.searchParams.append("key", key);
+    return processApplicationPage(this.env, {
+      ...input,
+      profile,
+      company: applicationRun?.company,
+      jobTitle: applicationRun?.jobTitle
+    });
+  }
+
+  async workflowGenerateApplicationAnswers(input: {
+    runId: string;
+    ownerName: string;
+    pageIndex: number;
+    fields: GeneratedOpenAnswerRequest[];
+    pageTitle?: string;
+    sectionHeading?: string;
+    ats?: string;
+  }): Promise<GeneratedApplicationAnswerState> {
+    const run = this.applicationRow(input.runId);
+    if (!run?.workflowId || run.workflowId !== input.runId) {
+      throw new Error("Application run was not found.");
     }
-    const memoryResponse = await memoryAgent.fetch(
-      new Request(memoryUrl, {
-        headers: { "X-WorkingHelper-Internal": "week3" }
-      })
-    );
-    const memoryPayload = await memoryResponse.json<{
-      data?: { memories?: MemoryEntry[] };
-    }>();
-    const profile = buildApplicantProfile(
-      resume,
-      isDemo ? [] : memoryPayload.data?.memories || [],
-      isDemo ? undefined : this.getResumeFileLocal()
-    );
-    if (isDemo) {
-      profile.work.authorization = "Yes";
-      profile.work.requiresSponsorship = "No";
-      profile.work.remotePreference = "Remote";
-      profile.work.availableDate = "2026-09-01";
-      profile.preferences.favoriteProgrammingLanguage = "TypeScript";
+    if (["submitted", "failed", "blocked", "cancelled"].includes(run.status)) {
+      return {};
     }
-    return processApplicationPage(this.env, { ...input, profile });
+    const fields = input.fields.slice(0, 18).map((field) => ({
+      ...field,
+      stateKey: generatedOpenAnswerKey(input.pageIndex, field.fieldId),
+      questionIdentity: openAnswerQuestionIdentity(field.questionText)
+    }));
+    const profile = await this.applicationWorkflowProfile(input.ownerName, run);
+    const answers = await generateOpenApplicationAnswers(this.env, {
+      fields,
+      profile,
+      company: run.company,
+      jobTitle: run.jobTitle,
+      page: {
+        pageIndex: input.pageIndex,
+        pageTitle: input.pageTitle,
+        sectionHeading: input.sectionHeading,
+        ats: input.ats
+      }
+    });
+    return generatedOpenAnswerDelta(fields, answers);
   }
 
   async workflowReleaseApplicationBrowserSession(

@@ -14,6 +14,7 @@ import {
 } from "./controlAdapters";
 import { mapFormFields } from "./fieldMapper";
 import { languageMatrixAnswer, languageMatrixTarget } from "./languageMatrix";
+import { generatedOpenAnswerValue } from "./openAnswerGenerator";
 import { isExplicitPermanentProfileKey, profileValue } from "./profile";
 import {
   planRepeatableSection,
@@ -35,6 +36,7 @@ import type {
   FormOptionDescriptor,
   FormFieldDescriptor,
   FormControlKind,
+  GeneratedApplicationAnswerState,
   RepeatSectionKind,
   ResolvedField,
   SavedAnswerCandidate
@@ -51,11 +53,15 @@ export type BrowserStepInput = {
   url: string;
   pageIndex: number;
   profile: ApplicantProfile;
+  company?: string;
+  jobTitle?: string;
   /** Authenticated account partition used for semantic answer retrieval. */
   ownerName?: string;
   answers?: Record<string, string>;
   /** RAG candidates scoped to this authenticated user. */
   savedAnswerCandidates?: SavedAnswerCandidate[];
+  /** Run-scoped AI drafts kept separate from user-confirmed answers. */
+  generatedAnswers?: GeneratedApplicationAnswerState;
   browserSessionId?: string;
   /** The durable Workflow acquired this session immediately before this step. */
   initializeBrowserSession?: boolean;
@@ -142,7 +148,11 @@ export function repeatIndexesInDomOrder(
   });
 }
 
-/** Stable across rescans of the same form, unlike a DOM-array index. */
+/**
+ * Stable across rescans of the same form, unlike a DOM-array index.
+ * questionText is deliberately excluded so adding shared prompt context does
+ * not invalidate answers already keyed to the underlying control.
+ */
 export function stableFieldId(
   field: Pick<
     FormFieldDescriptor,
@@ -337,6 +347,7 @@ export async function discoverFormFields(page: Page) {
             type?: string;
             required?: boolean;
             autocomplete?: string;
+            maxLength?: number;
             options?: HTMLOptionsCollection;
             multiple?: boolean;
             checked?: boolean;
@@ -420,7 +431,6 @@ export async function discoverFormFields(page: Page) {
             labelledText,
             siblingLabelText,
             ariaLabelledText,
-            applicationQuestionPromptText,
             headingText
           ]
             .filter(Boolean)
@@ -523,6 +533,10 @@ export async function discoverFormFields(page: Page) {
             ariaLabel: html.getAttribute("aria-label") || undefined,
             placeholder: html.getAttribute("placeholder") || undefined,
             autocomplete: html.autocomplete || undefined,
+            maxLength:
+              typeof html.maxLength === "number" && html.maxLength > 0
+                ? html.maxLength
+                : undefined,
             required:
               Boolean(html.required) ||
               html.getAttribute("aria-required") === "true",
@@ -553,6 +567,7 @@ export async function discoverFormFields(page: Page) {
               ?.filter((option) => option.selected)
               .map((option) => option.label),
             sectionHeading: headingText || undefined,
+            questionText: applicationQuestionPromptText || undefined,
             // Parent text can contain answers from sibling controls. Retain
             // only associated, value-free semantic text.
             nearbyText: safeNearbyText || undefined,
@@ -599,6 +614,7 @@ export async function discoverFormFields(page: Page) {
       ariaLabel: clean(field.ariaLabel),
       placeholder: clean(field.placeholder),
       sectionHeading: clean(field.sectionHeading),
+      questionText: clean(field.questionText),
       nearbyText: clean(field.nearbyText),
       options: field.options?.map(clean).filter(Boolean),
       optionDetails: field.optionDetails
@@ -701,6 +717,7 @@ function fieldLabel(field: FormFieldDescriptor) {
   return (
     field.label ||
     field.ariaLabel ||
+    field.questionText ||
     field.placeholder ||
     field.name ||
     field.id ||
@@ -733,6 +750,7 @@ export function isCustomScreeningField(field: ResolvedField) {
     field.descriptor.ariaLabel,
     field.descriptor.placeholder,
     field.descriptor.sectionHeading,
+    field.descriptor.questionText,
     field.descriptor.nearbyText
   ]
     .filter(Boolean)
@@ -754,6 +772,11 @@ export function isCustomScreeningField(field: ResolvedField) {
 function hasExplicitVerifiedValue(field: ResolvedField) {
   if (!field.value?.trim()) return false;
   if (field.mapping.valueSource === "saved_answer") return true;
+  // Generated answers pass a deterministic non-sensitive policy and are kept
+  // separate from user-confirmed memory. They may satisfy this run only.
+  if (field.mapping.valueSource === "generated") {
+    return !field.mapping.sensitive;
+  }
   return (
     field.mapping.valueSource === "profile" &&
     isExplicitPermanentProfileKey(field.mapping.canonicalKey)
@@ -761,8 +784,11 @@ function hasExplicitVerifiedValue(field: ResolvedField) {
 }
 
 /**
- * Resolves a field in this order: current-run answer, structured resume or
- * exact permanent profile, reusable historical answer, then missing/HITL.
+ * Resolves a field in this order: current-run answer, exact permanent profile,
+ * a write-once generated draft, ordinary structured resume/profile value,
+ * reusable historical answer, then missing/HITL. This lets a targeted draft
+ * answer a broad narrative question instead of pasting (for example) one raw
+ * work-description field into it.
  * Sensitive permanent-profile values are safe here because profile.ts only
  * exposes them from dedicated exact keys and never from inferred text.
  */
@@ -771,7 +797,8 @@ export function resolveApplicationField(
   mapping: FieldMapping,
   currentAnswer: string | undefined,
   profileFieldValue: string | undefined,
-  historicalAnswer?: string
+  historicalAnswer?: string,
+  generatedAnswer?: string
 ): ResolvedField {
   const supplied =
     typeof currentAnswer === "string" && currentAnswer.trim().length > 0
@@ -791,10 +818,8 @@ export function resolveApplicationField(
   }
 
   const profileValue = profileFieldValue?.trim() || undefined;
-  if (profileValue) {
-    const explicitPermanent = isExplicitPermanentProfileKey(
-      mapping.canonicalKey
-    );
+  const explicitPermanent = isExplicitPermanentProfileKey(mapping.canonicalKey);
+  if (profileValue && explicitPermanent) {
     return {
       descriptor,
       mapping: {
@@ -803,6 +828,31 @@ export function resolveApplicationField(
         // A sensitive field may auto-fill only when its value came from a
         // dedicated permanent key written from an explicit user statement.
         requiresUser: mapping.requiresUser && !explicitPermanent
+      },
+      value: profileValue
+    };
+  }
+
+  const generated = generatedAnswer?.trim() || undefined;
+  if (generated && !mapping.sensitive) {
+    return {
+      descriptor,
+      mapping: {
+        ...mapping,
+        confidence: 0.9,
+        requiresUser: false,
+        valueSource: "generated"
+      },
+      value: generated
+    };
+  }
+
+  if (profileValue) {
+    return {
+      descriptor,
+      mapping: {
+        ...mapping,
+        valueSource: "profile"
       },
       value: profileValue
     };
@@ -1146,6 +1196,25 @@ async function inspectHumanChallenge(page: Page) {
   };
 }
 
+export async function setNativeCheckedWithFallback(
+  locator: {
+    setChecked: (
+      checked: boolean,
+      options?: { force?: boolean }
+    ) => Promise<unknown>;
+  },
+  checked: boolean
+) {
+  try {
+    await locator.setChecked(checked);
+  } catch {
+    // Lever visually restyles native checkboxes and may temporarily intercept
+    // actionability while its required-group script updates. The caller reads
+    // the resulting checked state back, so this remains bounded and verified.
+    await locator.setChecked(checked, { force: true });
+  }
+}
+
 async function fillLocator(
   env: Env,
   page: Page,
@@ -1239,8 +1308,9 @@ async function fillLocator(
       : (await locator.getAttribute("aria-checked")) === "true";
     if (before !== desired.checked) {
       if (nativeCheckable) {
-        if (desired.checked) await locator.check();
-        else if (kind === "checkbox") await locator.uncheck();
+        if (desired.checked || kind === "checkbox") {
+          await setNativeCheckedWithFallback(locator, desired.checked);
+        }
       } else {
         await locator.click({ trial: true });
         await locator.click();
@@ -1488,7 +1558,12 @@ export function structuralFingerprintFields(fields: FormFieldDescriptor[]) {
     field.repeatKind,
     field.repeatIndex,
     field.repeatItemRef,
-    field.repeatSectionId
+    field.repeatSectionId,
+    // Keep the control's stable field ID independent from shared prompt text,
+    // but bind a state-changing approval to the actual semantic question the
+    // user reviewed. Case/Unicode/whitespace-only presentation changes do not
+    // invalidate the checkpoint; a different prompt does.
+    clean(field.questionText).normalize("NFKC").toLowerCase()
   ]);
 }
 
@@ -1789,7 +1864,7 @@ export async function processApplicationPage(
               baseSavedAnswerCandidates,
             0.84
           );
-      return resolveApplicationField(
+      const baseField = resolveApplicationField(
         descriptor,
         mapping,
         answers[mapping.fieldId],
@@ -1801,6 +1876,22 @@ export async function processApplicationPage(
         // Historical answers follow the structured/exact profile and only
         // arrive after selectSavedAnswer's provenance/sensitivity checks.
         reusableAnswer?.value
+      );
+      return resolveApplicationField(
+        descriptor,
+        mapping,
+        answers[mapping.fieldId],
+        profileValueForDescriptor(
+          input.profile,
+          mapping.canonicalKey,
+          descriptor
+        ),
+        reusableAnswer?.value,
+        generatedOpenAnswerValue(
+          input.generatedAnswers,
+          input.pageIndex,
+          baseField
+        )
       );
     });
 

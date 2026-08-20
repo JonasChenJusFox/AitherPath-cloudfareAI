@@ -42,4 +42,53 @@ describe("application retry checkpoint safety", () => {
     );
     expect(retry).toContain("interruptId: current.interruptId");
   });
+
+  it("keeps the real question and removes Lever machine labels", () => {
+    const sanitizer = section(
+      "private sanitizeApplicationInterruptPayload",
+      "private applicationList"
+    );
+
+    expect(sanitizer).toContain("field.question.slice(0, 1000)");
+    expect(sanitizer).toContain("machineLabel");
+    expect(sanitizer).toContain('question || "Application question"');
+  });
+
+  it("keeps the full generated-draft state out of page and event persistence", () => {
+    const generator = section(
+      "async workflowGenerateApplicationAnswers",
+      "async workflowReleaseApplicationBrowserSession"
+    );
+
+    expect(generator).toContain("generateOpenApplicationAnswers");
+    expect(generator).toContain("generatedOpenAnswerDelta");
+    expect(generator).not.toContain("workflowRecordApplicationPage");
+    expect(generator).not.toContain("recordApplicationEvent");
+  });
+
+  it("allowlists bounded question/answer previews only for final approval", () => {
+    const sanitizer = section(
+      "private sanitizeApplicationInterruptPayload",
+      "private applicationList"
+    );
+    const finalApprovalStart = sanitizer.indexOf(
+      'if (kind === "final_approval")'
+    );
+    expect(finalApprovalStart).toBeGreaterThanOrEqual(0);
+    const beforeFinalApproval = sanitizer.slice(0, finalApprovalStart);
+    const finalApproval = sanitizer.slice(finalApprovalStart);
+
+    expect(beforeFinalApproval).not.toContain("generatedAnswerPreviews");
+    expect(finalApproval).toContain("payload.generatedAnswerPreviews");
+    expect(finalApproval).toContain(".slice(0, 12)");
+    expect(finalApproval).toContain("preview.question.trim().slice(0, 500)");
+    expect(finalApproval).toContain("preview.answer.trim().slice(0, 1200)");
+    expect(finalApproval).toContain("[{ question, answer }]");
+    expect(finalApproval).toContain(
+      "payload.generatedAnswerPreviewOmittedCount"
+    );
+    expect(finalApproval).toContain("Math.min(");
+    expect(finalApproval).not.toContain("preview.fieldId");
+    expect(finalApproval).not.toContain("preview.stateKey");
+  });
 });
