@@ -759,14 +759,18 @@ function nativeRadioGroupAnswerId(field: FormFieldDescriptor) {
   return groupKey ? `radio-group-${hashString(groupKey)}` : undefined;
 }
 
+export function requiresCurrentRunConditionalAnswer(
+  field: Partial<FormFieldDescriptor>
+) {
+  return (
+    field.tag === "input" &&
+    field.type?.toLowerCase() === "checkbox" &&
+    /\bif\s+so\b.{0,120}\bdates?\b/i.test(clean(field.questionText))
+  );
+}
+
 function conditionalDateCheckboxGroupKey(field: FormFieldDescriptor) {
-  if (
-    field.tag !== "input" ||
-    field.type?.toLowerCase() !== "checkbox" ||
-    !/\bif\s+so\b.{0,120}\bdates?\b/i.test(clean(field.questionText))
-  ) {
-    return undefined;
-  }
+  if (!requiresCurrentRunConditionalAnswer(field)) return undefined;
   const controlIdentity = clean(field.name) || clean(field.questionText);
   const questionIdentity = clean(field.questionText)
     .normalize("NFKC")
@@ -2206,6 +2210,7 @@ export async function processApplicationPage(
             (field) => field.fieldId === mapping.fieldId
           );
           if (!descriptor) return false;
+          if (requiresCurrentRunConditionalAnswer(descriptor)) return false;
           return (
             !languageMatrixTarget(descriptor) &&
             !currentRunAnswerForDescriptor(descriptor, answers) &&
@@ -2275,25 +2280,30 @@ export async function processApplicationPage(
         (field) => field.fieldId === mapping.fieldId
       )!;
       const currentAnswer = currentRunAnswerForDescriptor(descriptor, answers);
-      const reusableAnswer = languageMatrixTarget(descriptor)
+      const currentRunOnly = requiresCurrentRunConditionalAnswer(descriptor);
+      const reusableAnswer =
+        languageMatrixTarget(descriptor) || currentRunOnly
+          ? undefined
+          : selectSavedAnswer(
+              descriptor,
+              mapping.canonicalKey,
+              retrievedCandidatesByFieldId.get(mapping.fieldId) ||
+                baseSavedAnswerCandidates,
+              0.84,
+              mapping.sensitive
+            );
+      const profileFieldValue = currentRunOnly
         ? undefined
-        : selectSavedAnswer(
-            descriptor,
+        : profileValueForDescriptor(
+            input.profile,
             mapping.canonicalKey,
-            retrievedCandidatesByFieldId.get(mapping.fieldId) ||
-              baseSavedAnswerCandidates,
-            0.84,
-            mapping.sensitive
+            descriptor
           );
       const baseField = resolveApplicationField(
         descriptor,
         mapping,
         currentAnswer,
-        profileValueForDescriptor(
-          input.profile,
-          mapping.canonicalKey,
-          descriptor
-        ),
+        profileFieldValue,
         // Historical answers follow the structured/exact profile and only
         // arrive after selectSavedAnswer's provenance/sensitivity checks.
         reusableAnswer?.value
@@ -2302,17 +2312,15 @@ export async function processApplicationPage(
         descriptor,
         mapping,
         currentAnswer,
-        profileValueForDescriptor(
-          input.profile,
-          mapping.canonicalKey,
-          descriptor
-        ),
+        profileFieldValue,
         reusableAnswer?.value,
-        generatedOpenAnswerValue(
-          input.generatedAnswers,
-          input.pageIndex,
-          baseField
-        )
+        currentRunOnly
+          ? undefined
+          : generatedOpenAnswerValue(
+              input.generatedAnswers,
+              input.pageIndex,
+              baseField
+            )
       );
     });
     const fields = normalizeResolvedConditionalCheckboxGroups(

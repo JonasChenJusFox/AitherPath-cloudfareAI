@@ -20,6 +20,7 @@ import {
   profileValueForDescriptor,
   repeatIndexesInDomOrder,
   repeatableSectionsFromFields,
+  requiresCurrentRunConditionalAnswer,
   resolveApplicationField,
   resolvedFieldsInFillOrder,
   sameApplicationAction,
@@ -670,6 +671,13 @@ describe("application browser safety", () => {
       );
 
     const initial = resolveWith({});
+    expect(requiresCurrentRunConditionalAnswer(descriptors[2])).toBe(true);
+    expect(requiresCurrentRunConditionalAnswer(descriptors[0])).toBe(false);
+    expect(
+      currentRunAnswerForDescriptor(descriptors[2], {
+        [descriptors[2].fieldId]: "Yes"
+      })
+    ).toBeUndefined();
     const initialWaiting = waitingFieldsForResolvedFields(initial);
     expect(initialWaiting.map((field) => field.label)).toEqual([
       offerQuestion,
