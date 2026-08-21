@@ -273,6 +273,8 @@ export type ApplicationWaitingField = {
   canonicalKey?: CanonicalProfileKey | null;
   /** Sensitive answers require exact-key reuse; fuzzy RAG reuse is forbidden. */
   sensitive?: boolean;
+  /** Server-derived permission to request an editable, resume-grounded draft. */
+  aiAutoEligible?: true;
   /** Bounded form question text, never an inferred answer. */
   question?: string;
   inputType?:

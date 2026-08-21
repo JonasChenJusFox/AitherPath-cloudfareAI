@@ -23,6 +23,7 @@ type InterruptEvent = {
 
 type AnswerEvent = InterruptEvent & {
   answers: Record<string, string>;
+  nonReusableFieldIds?: string[];
 };
 
 type TakeoverEvent = InterruptEvent & {
@@ -974,13 +975,23 @@ export class FormFillWorkflow extends AgentWorkflow<
             );
           }
           answers = { ...answers, ...answer.payload.answers };
-          await this.agent.workflowSaveApplicationAnswers(
-            input.runId,
-            answer.payload.answers,
-            waitingFields,
-            input.ownerName,
-            currentUrl
+          const nonReusableFieldIds = new Set(
+            answer.payload.nonReusableFieldIds || []
           );
+          const reusableAnswers = Object.fromEntries(
+            Object.entries(answer.payload.answers).filter(
+              ([fieldId]) => !nonReusableFieldIds.has(fieldId)
+            )
+          );
+          if (Object.keys(reusableAnswers).length > 0) {
+            await this.agent.workflowSaveApplicationAnswers(
+              input.runId,
+              reusableAnswers,
+              waitingFields,
+              input.ownerName,
+              currentUrl
+            );
+          }
           await this.agent.workflowUpdateApplication(input.runId, {
             status: "running",
             message: "Resuming with the user-confirmed application answers."

@@ -2,7 +2,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ApplicantProfile } from "./types";
 import {
   OPEN_ANSWER_BATCH_SIZE,
+  assistedOpenAnswerRequest,
   buildOpenAnswerEvidence,
+  classifyAssistedOpenApplicationQuestion,
   classifyOpenApplicationQuestion,
   generateOpenApplicationAnswers,
   generatedOpenAnswerDelta,
@@ -337,6 +339,107 @@ describe("open application answer generator", () => {
         field({ questionText: "Are you willing to relocate?" })
       )
     ).toMatchObject({ eligible: false, reason: "subjective_or_commitment" });
+  });
+
+  it("keeps AI Auto broader than unattended generation without weakening hard exclusions", () => {
+    expect(
+      classifyOpenApplicationQuestion(
+        field({ questionText: "Why do you love Java?" })
+      )
+    ).toMatchObject({ eligible: false, reason: "not_resume_grounded" });
+    expect(
+      classifyAssistedOpenApplicationQuestion(
+        field({ questionText: "Why do you love Java?" })
+      )
+    ).toMatchObject({ eligible: true, reason: "eligible_resume_grounded" });
+    expect(
+      classifyAssistedOpenApplicationQuestion(
+        field({ questionText: "Anything else you would like us to know?" })
+      )
+    ).toMatchObject({ eligible: true, reason: "eligible_resume_grounded" });
+    expect(
+      classifyAssistedOpenApplicationQuestion(
+        field({ questionText: "Are you willing to relocate?" })
+      )
+    ).toMatchObject({ eligible: false, reason: "subjective_or_commitment" });
+    expect(
+      classifyAssistedOpenApplicationQuestion(
+        field({ questionText: "Explain your salary expectations." })
+      )
+    ).toMatchObject({ eligible: false, reason: "sensitive_or_legal" });
+    expect(
+      classifyAssistedOpenApplicationQuestion(
+        field({
+          questionText: "Why do you love Java?",
+          controlKind: "native_select",
+          options: ["Yes", "No"]
+        })
+      )
+    ).toMatchObject({ eligible: false, reason: "unsupported_control" });
+  });
+
+  it("builds an assisted request separately from the unattended request", () => {
+    const resolved = {
+      descriptor: {
+        fieldId: "favorite-language",
+        tag: "textarea" as const,
+        controlKind: "textarea" as const,
+        questionText: "Why do you love Java?",
+        required: true,
+        locatorHint: "#favorite-language"
+      },
+      mapping: {
+        fieldId: "favorite-language",
+        canonicalKey: null,
+        confidence: 0,
+        requiresUser: true,
+        sensitive: false,
+        valueSource: "missing" as const,
+        evidence: []
+      }
+    };
+
+    expect(generatedOpenAnswerRequest(0, resolved)).toBeNull();
+    expect(assistedOpenAnswerRequest(0, resolved)).toMatchObject({
+      fieldId: "favorite-language",
+      questionText: "Why do you love Java?"
+    });
+  });
+
+  it("uses the assisted policy only when an explicit draft is requested", async () => {
+    const fetchMock = vi.fn(async () =>
+      response([
+        {
+          fieldId: "favorite-language",
+          status: "grounded",
+          answer: "I prefer Java because I enjoy building reliable services.",
+          evidenceRefs: ["profile:preference:favorite-programming-language"]
+        }
+      ])
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const applicant = profile();
+    applicant.preferences.favoriteProgrammingLanguage = "Java";
+    applicant.preferences.favoriteProgrammingLanguageReason =
+      "I enjoy building reliable services.";
+    const question = field({
+      fieldId: "favorite-language",
+      questionText: "Why do you love Java?"
+    });
+
+    const automatic = await generateOpenApplicationAnswers(
+      { OPENAI_API_KEY: "test-key" } as Env,
+      { fields: [question], profile: applicant }
+    );
+    expect(automatic.size).toBe(0);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    const assisted = await generateOpenApplicationAnswers(
+      { OPENAI_API_KEY: "test-key" } as Env,
+      { fields: [question], profile: applicant, mode: "assisted" }
+    );
+    expect(assisted.get("favorite-language")).toMatch(/reliable services/);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it.each([

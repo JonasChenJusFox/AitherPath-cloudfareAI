@@ -74,10 +74,11 @@ import {
 } from "./resume/languageMigration";
 import { buildApplicantProfile } from "./applications/profile";
 import {
-  parseSavedAnswerMemory,
-  savedAnswerFromWaitingField,
+  applicationQuestionText,
   canPersistAsGlobalProfileValue,
   canPersistAsReusableApplicationAnswer,
+  parseSavedAnswerMemory,
+  savedAnswerFromWaitingField,
   serializeSavedAnswerMemory
 } from "./applications/savedAnswers";
 import {
@@ -86,6 +87,8 @@ import {
   releaseApplicationBrowserSession
 } from "./applications/browser";
 import {
+  assistedOpenAnswerRequest,
+  classifyAssistedOpenApplicationQuestion,
   generateOpenApplicationAnswers,
   generatedOpenAnswerDelta,
   generatedOpenAnswerKey,
@@ -203,6 +206,8 @@ type ScheduledEmailStatus =
   | "cancelled";
 
 const RESUME_LANGUAGE_MIGRATION_TIMEOUT_MS = 30_000;
+const APPLICATION_DRAFT_WINDOW_MS = 10 * 60 * 1_000;
+const MAX_APPLICATION_DRAFTS_PER_FIELD = 5;
 // Keeps the reconstructed data URL within resumeParseRequestSchema's 16 MB
 // bound (28-byte prefix plus four base64 bytes for each three raw bytes).
 const RESUME_LANGUAGE_MIGRATION_MAX_PDF_BYTES = 11_999_979;
@@ -230,6 +235,12 @@ type StagedResumePdf = {
   mediaType: "application/pdf";
   contentHash: string;
   updatedAt: number;
+};
+
+type ApplicationDraftRequestState = {
+  windowStartedAt: number;
+  count: number;
+  inFlight?: Promise<{ fieldId: string; answer: string }>;
 };
 
 const APPLICATION_PROFILE_MEMORY_KEYS: Partial<
@@ -390,6 +401,11 @@ export class ChatAgent extends AIChatAgent<Env> {
   private memoryOwnerName = "";
   private week3TablesReady = false;
   private resumeLanguageMigrations = new Map<string, Promise<ResumeProfile>>();
+  private applicationDraftRequests = new Map<
+    string,
+    ApplicationDraftRequestState
+  >();
+  private applicationAnswersInFlight = new Set<string>();
 
   /**
    * Worker-internal Durable Object RPC used by the one-time signed migration
@@ -1057,6 +1073,33 @@ export class ChatAgent extends AIChatAgent<Env> {
               : undefined;
           const rawLabel =
             typeof field.label === "string" ? field.label.slice(0, 500) : "";
+          const inputType =
+            typeof field.inputType === "string"
+              ? field.inputType.slice(0, 40)
+              : undefined;
+          const options = Array.isArray(field.options)
+            ? field.options
+                .filter(
+                  (option): option is string => typeof option === "string"
+                )
+                .slice(0, 100)
+                .map((option) => option.slice(0, 300))
+            : undefined;
+          const sensitive = field.sensitive === true;
+          const aiAutoEligible =
+            field.aiAutoEligible === true &&
+            !sensitive &&
+            Boolean(question) &&
+            classifyAssistedOpenApplicationQuestion({
+              fieldId: field.fieldId,
+              questionText: question || "",
+              controlKind:
+                inputType === "text" || inputType === "textarea"
+                  ? inputType
+                  : undefined,
+              inputType,
+              options
+            }).eligible;
           // Lever names custom questions with internal capabilities such as
           // cards[uuid][field0]. They are useful for locating a control but
           // are not a user-facing label and must never leak into HITL UI.
@@ -1076,18 +1119,10 @@ export class ChatAgent extends AIChatAgent<Env> {
                 typeof field.reason === "string"
                   ? field.reason.slice(0, 500)
                   : undefined,
-              inputType:
-                typeof field.inputType === "string"
-                  ? field.inputType.slice(0, 40)
-                  : undefined,
-              options: Array.isArray(field.options)
-                ? field.options
-                    .filter(
-                      (option): option is string => typeof option === "string"
-                    )
-                    .slice(0, 100)
-                    .map((option) => option.slice(0, 300))
-                : undefined,
+              inputType,
+              options,
+              sensitive,
+              ...(aiAutoEligible ? { aiAutoEligible: true } : {}),
               required: field.required === true
             }
           ];
@@ -2299,12 +2334,20 @@ export class ChatAgent extends AIChatAgent<Env> {
     const input = (await request.json()) as {
       answers?: Record<string, string>;
       interruptId?: string;
+      nonReusableFieldIds?: unknown;
     };
     const { workflowId, current } = this.validateApplicationInterrupt(
       runId,
       input.interruptId,
       "waiting_for_answer"
     );
+    if (this.applicationInterruptWasAnswered(runId, current.interruptId)) {
+      throw new ApiError(
+        "VALIDATION_ERROR",
+        "This application prompt has already been answered. Refresh the task before answering again.",
+        409
+      );
+    }
     const answers: Record<string, string> = {};
     for (const [rawFieldId, rawValue] of Object.entries(input.answers || {})) {
       if (typeof rawValue !== "string") continue;
@@ -2352,18 +2395,284 @@ export class ChatAgent extends AIChatAgent<Env> {
         409
       );
     }
-    await this.sendWorkflowEvent("FORM_FILL_WORKFLOW", workflowId, {
-      type: `application-answer-${runId}-${current.interruptId}`,
-      payload: {
-        answers,
-        interruptId: current.interruptId
+    if (
+      input.nonReusableFieldIds !== undefined &&
+      !Array.isArray(input.nonReusableFieldIds)
+    ) {
+      throw new ApiError(
+        "VALIDATION_ERROR",
+        "The AI draft field list is invalid.",
+        400
+      );
+    }
+    const nonReusableFieldIds = (
+      Array.isArray(input.nonReusableFieldIds) ? input.nonReusableFieldIds : []
+    ).map((fieldId) => (typeof fieldId === "string" ? fieldId.trim() : ""));
+    if (
+      nonReusableFieldIds.length > 50 ||
+      nonReusableFieldIds.some(
+        (fieldId) =>
+          !fieldId ||
+          fieldId.length > 200 ||
+          !allowedFieldIds.has(fieldId) ||
+          !Object.hasOwn(answers, fieldId)
+      ) ||
+      new Set(nonReusableFieldIds).size !== nonReusableFieldIds.length
+    ) {
+      throw new ApiError(
+        "VALIDATION_ERROR",
+        "One or more AI draft fields do not belong to these application answers.",
+        400
+      );
+    }
+    const deliveryKey = `${runId}:${current.interruptId}`;
+    if (this.applicationAnswersInFlight.has(deliveryKey)) {
+      throw new ApiError(
+        "VALIDATION_ERROR",
+        "These application answers are already being delivered.",
+        409
+      );
+    }
+    this.applicationAnswersInFlight.add(deliveryKey);
+    try {
+      await this.sendWorkflowEvent("FORM_FILL_WORKFLOW", workflowId, {
+        type: `application-answer-${runId}-${current.interruptId}`,
+        payload: {
+          answers,
+          nonReusableFieldIds,
+          interruptId: current.interruptId
+        }
+      });
+      this.recordApplicationEvent(runId, "user:answered", {
+        interruptId: current.interruptId,
+        fieldIds: Object.keys(answers),
+        nonReusableCount: nonReusableFieldIds.length
+      });
+    } finally {
+      this.applicationAnswersInFlight.delete(deliveryKey);
+    }
+    return { accepted: true, runId };
+  }
+
+  private applicationInterruptWasAnswered(runId: string, interruptId: string) {
+    if (this.applicationAnswersInFlight.has(`${runId}:${interruptId}`)) {
+      return true;
+    }
+    return this.sql<{ payload_json: string }>`
+      SELECT payload_json FROM application_events
+      WHERE run_id = ${runId} AND event_type = ${"user:answered"}
+      ORDER BY created_at DESC, rowid DESC LIMIT 20
+    `.some((row) => {
+      try {
+        const payload = JSON.parse(row.payload_json) as {
+          interruptId?: unknown;
+        };
+        return payload.interruptId === interruptId;
+      } catch {
+        return false;
       }
     });
-    this.recordApplicationEvent(runId, "user:answered", {
-      interruptId: current.interruptId,
-      fieldIds: Object.keys(answers)
-    });
-    return { accepted: true, runId };
+  }
+
+  /**
+   * Generates an ephemeral, editable answer for one current question. The
+   * client supplies only opaque IDs; question text, control metadata, profile,
+   * and job context are reconstructed inside this account-owned object.
+   */
+  private async draftApplicationAnswer(runId: string, request: Request) {
+    const input = (await request.json().catch(() => null)) as {
+      interruptId?: unknown;
+      fieldId?: unknown;
+    } | null;
+    if (
+      !input ||
+      typeof input.fieldId !== "string" ||
+      !input.fieldId.trim() ||
+      input.fieldId.length > 200
+    ) {
+      throw new ApiError(
+        "VALIDATION_ERROR",
+        "Choose a current open application question for AI Auto.",
+        400
+      );
+    }
+    const fieldId = input.fieldId.trim();
+    const { run, current } = this.validateApplicationInterrupt(
+      runId,
+      input.interruptId,
+      "waiting_for_answer"
+    );
+    if (this.applicationInterruptWasAnswered(runId, current.interruptId)) {
+      throw new ApiError(
+        "VALIDATION_ERROR",
+        "This application prompt has already been answered. Refresh the task before requesting a draft.",
+        409
+      );
+    }
+
+    const resolveTrustedField = (checkpoint: typeof current) => {
+      const waitingFields = Array.isArray(checkpoint.payload.waitingFields)
+        ? (checkpoint.payload.waitingFields as Array<Record<string, unknown>>)
+        : [];
+      const matchingWaitingFields = waitingFields.filter(
+        (field) => field.fieldId === fieldId
+      );
+      if (
+        matchingWaitingFields.length !== 1 ||
+        matchingWaitingFields[0].aiAutoEligible !== true
+      ) {
+        throw new ApiError(
+          "VALIDATION_ERROR",
+          "AI Auto is not available for this application question.",
+          422
+        );
+      }
+      const pageIndex = checkpoint.payload.pageIndex;
+      if (
+        typeof pageIndex !== "number" ||
+        !Number.isSafeInteger(pageIndex) ||
+        pageIndex < 0
+      ) {
+        throw new ApiError(
+          "VALIDATION_ERROR",
+          "The current application page is unavailable. Refresh the task before requesting a draft.",
+          409
+        );
+      }
+      const pageRow = this.sql<{ result_json: string }>`
+        SELECT result_json FROM application_pages
+        WHERE run_id = ${runId} AND page_index = ${pageIndex}
+        LIMIT 1
+      `[0];
+      let page: ApplicationPageResult;
+      try {
+        page = JSON.parse(pageRow?.result_json || "") as ApplicationPageResult;
+      } catch {
+        throw new ApiError(
+          "VALIDATION_ERROR",
+          "The current application page is unavailable. Refresh the task before requesting a draft.",
+          409
+        );
+      }
+      const fields = Array.isArray(page.fields)
+        ? page.fields.filter((field) => field?.descriptor?.fieldId === fieldId)
+        : [];
+      const pageWaitingFields = Array.isArray(page.waitingFields)
+        ? page.waitingFields.filter((field) => field?.fieldId === fieldId)
+        : [];
+      if (fields.length !== 1 || fields[0].mapping?.sensitive === true) {
+        throw new ApiError(
+          "VALIDATION_ERROR",
+          "AI Auto is not available for this application question.",
+          422
+        );
+      }
+      const draftRequest = assistedOpenAnswerRequest(pageIndex, fields[0]);
+      const waitingQuestion = matchingWaitingFields[0].question;
+      const pageWaitingQuestion = pageWaitingFields[0]?.question;
+      const descriptorQuestion = applicationQuestionText(
+        fields[0].descriptor
+      ).slice(0, 1000);
+      if (
+        !draftRequest ||
+        pageWaitingFields.length !== 1 ||
+        typeof waitingQuestion !== "string" ||
+        typeof pageWaitingQuestion !== "string" ||
+        openAnswerQuestionIdentity(waitingQuestion) !==
+          openAnswerQuestionIdentity(pageWaitingQuestion) ||
+        openAnswerQuestionIdentity(waitingQuestion) !==
+          openAnswerQuestionIdentity(descriptorQuestion)
+      ) {
+        throw new ApiError(
+          "VALIDATION_ERROR",
+          "AI Auto is not available for this application question.",
+          422
+        );
+      }
+      return { draftRequest, page };
+    };
+
+    const trusted = resolveTrustedField(current);
+    const requestKey = `${runId}:${current.interruptId}:${fieldId}`;
+    const now = Date.now();
+    for (const [key, state] of this.applicationDraftRequests) {
+      if (
+        !state.inFlight &&
+        now - state.windowStartedAt >= APPLICATION_DRAFT_WINDOW_MS
+      ) {
+        this.applicationDraftRequests.delete(key);
+      }
+    }
+    let state = this.applicationDraftRequests.get(requestKey);
+    if (!state || now - state.windowStartedAt >= APPLICATION_DRAFT_WINDOW_MS) {
+      state = { windowStartedAt: now, count: 0 };
+    }
+    if (state.inFlight) return state.inFlight;
+    if (state.count >= MAX_APPLICATION_DRAFTS_PER_FIELD) {
+      throw new ApiError(
+        "APPLICATION_ERROR",
+        "AI Auto has reached the retry limit for this question. You can edit the existing draft or answer it manually.",
+        429
+      );
+    }
+    state.count += 1;
+
+    const operation = (async () => {
+      let answer: string | undefined;
+      try {
+        const profile = await this.applicationWorkflowProfile(run.userId, run);
+        const answers = await generateOpenApplicationAnswers(this.env, {
+          fields: [trusted.draftRequest],
+          profile,
+          company: run.company,
+          jobTitle: run.jobTitle,
+          page: {
+            pageIndex: trusted.page.pageIndex,
+            pageTitle: trusted.page.title,
+            ats: trusted.page.ats
+          },
+          mode: "assisted"
+        });
+        answer = answers.get(fieldId)?.trim();
+      } catch {
+        throw new ApiError(
+          "APPLICATION_ERROR",
+          "AI Auto could not create a draft right now. Please try again.",
+          503
+        );
+      }
+      const latest = this.validateApplicationInterrupt(
+        runId,
+        current.interruptId,
+        "waiting_for_answer"
+      ).current;
+      resolveTrustedField(latest);
+      if (this.applicationInterruptWasAnswered(runId, current.interruptId)) {
+        throw new ApiError(
+          "VALIDATION_ERROR",
+          "The application question changed while AI Auto was drafting. Refresh the task before continuing.",
+          409
+        );
+      }
+      if (!answer) {
+        throw new ApiError(
+          "APPLICATION_ERROR",
+          "AI Auto could not produce a resume-grounded draft for this question. You can answer it manually.",
+          422
+        );
+      }
+      return { fieldId, answer };
+    })();
+    state.inFlight = operation;
+    this.applicationDraftRequests.set(requestKey, state);
+    try {
+      return await operation;
+    } finally {
+      const latestState = this.applicationDraftRequests.get(requestKey);
+      if (latestState?.inFlight === operation) {
+        latestState.inFlight = undefined;
+      }
+    }
   }
 
   private async approveApplication(runId: string, request: Request) {
@@ -3710,7 +4019,7 @@ If there is no durable profile fact, return an empty memories array.`,
           });
         }
         const match = url.pathname.match(
-          /^\/internal\/applications(?:\/([^/]+))?(?:\/(answers|approve|cancel|takeover|takeover-complete|retry))?$/
+          /^\/internal\/applications(?:\/([^/]+))?(?:\/(answer-draft|answers|approve|cancel|takeover|takeover-complete|retry))?$/
         );
         if (!match) {
           throw new ApiError(
@@ -3751,6 +4060,9 @@ If there is no durable profile fact, return an empty memories array.`,
         }
         if (runId && action === "answers" && request.method === "POST") {
           return successJson(await this.answerApplication(runId, request));
+        }
+        if (runId && action === "answer-draft" && request.method === "POST") {
+          return successJson(await this.draftApplicationAnswer(runId, request));
         }
         if (runId && action === "approve" && request.method === "POST") {
           return successJson(await this.approveApplication(runId, request));

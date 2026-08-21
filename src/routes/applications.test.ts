@@ -141,6 +141,26 @@ describe("public application routes", () => {
     ).toBe("/internal/applications/run%20id/retry");
   });
 
+  it("proxies an authenticated AI answer-draft request to the account object", async () => {
+    const { env, fetch } = testEnv();
+    const response = await handleApplicationRoutes(
+      request("/api/applications/run-id/answer-draft", {
+        method: "POST",
+        headers: {
+          Origin: "https://workinghelper.com"
+        }
+      }),
+      env
+    );
+
+    expect(response?.status).toBe(200);
+    const forwarded = fetch.mock.calls[0]?.[0] as Request;
+    expect(new URL(forwarded.url).pathname).toBe(
+      "/internal/applications/run-id/answer-draft"
+    );
+    expect(forwarded.method).toBe("POST");
+  });
+
   it("keeps same-origin protection on the new start endpoints", async () => {
     const { env, fetch } = testEnv();
     const response = await handleApplicationRoutes(

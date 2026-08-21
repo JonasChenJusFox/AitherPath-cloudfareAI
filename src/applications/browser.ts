@@ -15,7 +15,10 @@ import {
 } from "./controlAdapters";
 import { mapFormFields } from "./fieldMapper";
 import { languageMatrixAnswer, languageMatrixTarget } from "./languageMatrix";
-import { generatedOpenAnswerValue } from "./openAnswerGenerator";
+import {
+  assistedOpenAnswerRequest,
+  generatedOpenAnswerValue
+} from "./openAnswerGenerator";
 import { isExplicitPermanentProfileKey, profileValue } from "./profile";
 import {
   planRepeatableSection,
@@ -994,6 +997,9 @@ export function waitingFieldFor(
       : baseReason,
     canonicalKey: field.mapping.canonicalKey,
     sensitive: field.mapping.sensitive,
+    ...(!fillFailed && assistedOpenAnswerRequest(0, field)
+      ? { aiAutoEligible: true as const }
+      : {}),
     question: applicationQuestionText(field.descriptor).slice(0, 1000),
     // Rendering thousands of school/location options can exceed the durable
     // Workflow result limit. A typed label is matched against the full live

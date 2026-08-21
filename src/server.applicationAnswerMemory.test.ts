@@ -12,6 +12,21 @@ function section(start: string, end: string) {
 }
 
 describe("application answer memory boundaries", () => {
+  it("validates AI draft opt-outs as a subset of current submitted answers", () => {
+    const answer = section(
+      "private async answerApplication",
+      "private applicationInterruptWasAnswered"
+    );
+
+    expect(answer).toContain("input.nonReusableFieldIds");
+    expect(answer).toContain("applicationInterruptWasAnswered(");
+    expect(answer).toContain("nonReusableFieldIds.length > 50");
+    expect(answer).toContain("!allowedFieldIds.has(fieldId)");
+    expect(answer).toContain("!Object.hasOwn(answers, fieldId)");
+    expect(answer).toContain("new Set(nonReusableFieldIds).size");
+    expect(answer).toContain("nonReusableFieldIds,");
+  });
+
   it("writes neither reusable nor global memory for a sensitive grouped radio", () => {
     const saver = section(
       "async workflowSaveApplicationAnswers",

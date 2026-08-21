@@ -11,6 +11,7 @@ type ApplicationRoute = {
   runId: string | null;
   action:
     | "demo"
+    | "answer-draft"
     | "answers"
     | "approve"
     | "cancel"
@@ -35,7 +36,7 @@ function applicationPath(pathname: string): ApplicationRoute | null {
     return { runId: null, action: null, entrypoint: "recommended" };
   }
   const match = pathname.match(
-    /^\/api\/applications\/([^/]+)(?:\/(answers|approve|cancel|takeover|takeover-complete|retry))?$/
+    /^\/api\/applications\/([^/]+)(?:\/(answer-draft|answers|approve|cancel|takeover|takeover-complete|retry))?$/
   );
   let runId: string | null = null;
   if (match?.[1]) {

@@ -41,6 +41,11 @@ export type OpenAnswerGenerationInput = {
   company?: string;
   jobTitle?: string;
   page?: OpenAnswerPageContext;
+  /**
+   * Automatic generation remains deliberately narrow. `assisted` is used
+   * only after an authenticated user explicitly asks for an editable draft.
+   */
+  mode?: "automatic" | "assisted";
 };
 
 export type GeneratedOpenAnswerRequest = OpenApplicationQuestion & {
@@ -150,6 +155,24 @@ const OPEN_ENDED_TEXT_PATTERN = new RegExp(
   "i"
 );
 
+// An explicit AI Auto click may cover a few common professional prompts that
+// are too broad for unattended form filling. It still requires a positive
+// career/application signal and remains behind every hard safety exclusion in
+// classifyAssistedOpenApplicationQuestion.
+const ASSISTED_PROFESSIONAL_TEXT_PATTERN = new RegExp(
+  [
+    String.raw`\b(?:tell\s+(?:us\s+)?about\s+yourself|introduce\s+yourself|professional\s+summary|cover\s+letter)\b`,
+    String.raw`\b(?:anything\s+else\b.{0,100}\b(?:know|share)|what\s+should\s+(?:we|i)\s+know\s+about\s+you)\b`,
+    String.raw`\b(?:anything\s+else|additional\s+information)\b.{0,160}\b(?:application|candidate|role|position|job|professional|career|qualification)\b`,
+    String.raw`\bwhy\b.{0,100}\b(?:like|love|prefer|choose|enjoy)\b`,
+    String.raw`\b(?:favorite|favourite|preferred)\b.{0,100}\b(?:programming\s+language|technology|technical\s+stack|engineering\s+tool|framework|project)\b`,
+    String.raw`\b(?:strengths?|fit|contribute|bring)\b.{0,160}\b(?:role|position|job|team|company|organi[sz]ation|employer|candidate|application)\b`,
+    String.raw`\b(?:role|position|job|team|company|organi[sz]ation|employer)\b.{0,160}\b(?:strengths?|fit|contribute|bring)\b`,
+    String.raw`\bwhy\b.{0,80}\b(?:good|best|strong)\s+(?:fit|candidate)\b`
+  ].join("|"),
+  "i"
+);
+
 const OUTPUT_CONTACT_PATTERN =
   /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b|https?:\/\/|www\.|(?:\+?\d[\d\s().-]{7,}\d)/i;
 const SENSITIVE_EVIDENCE_PATTERN = new RegExp(
@@ -184,10 +207,10 @@ export function generatedOpenAnswerKey(pageIndex: number, fieldId: string) {
   return `${pageIndex}:${fieldId}`;
 }
 
-/** Convert a value-free browser observation into a safe generation request. */
-export function generatedOpenAnswerRequest(
+function openAnswerRequest(
   pageIndex: number,
-  field: ResolvedField
+  field: ResolvedField,
+  policy: (field: OpenApplicationQuestion) => OpenAnswerPolicy
 ): GeneratedOpenAnswerRequest | null {
   if (field.mapping.sensitive) return null;
   const descriptor = field.descriptor;
@@ -212,7 +235,30 @@ export function generatedOpenAnswerRequest(
     stateKey: generatedOpenAnswerKey(pageIndex, descriptor.fieldId),
     questionIdentity: openAnswerQuestionIdentity(questionText)
   };
-  return classifyOpenApplicationQuestion(request).eligible ? request : null;
+  return policy(request).eligible ? request : null;
+}
+
+/** Convert a value-free browser observation into an unattended-safe request. */
+export function generatedOpenAnswerRequest(
+  pageIndex: number,
+  field: ResolvedField
+): GeneratedOpenAnswerRequest | null {
+  return openAnswerRequest(pageIndex, field, classifyOpenApplicationQuestion);
+}
+
+/**
+ * Convert a value-free browser observation into an explicit, editable AI Auto
+ * request. This never authorizes form submission or reusable-answer storage.
+ */
+export function assistedOpenAnswerRequest(
+  pageIndex: number,
+  field: ResolvedField
+): GeneratedOpenAnswerRequest | null {
+  return openAnswerRequest(
+    pageIndex,
+    field,
+    classifyAssistedOpenApplicationQuestion
+  );
 }
 
 export function generatedOpenAnswerValue(
@@ -337,6 +383,24 @@ export function classifyOpenApplicationQuestion(
     return { eligible: false, reason: "not_resume_grounded" };
   }
   return { eligible: true, reason: "eligible_resume_grounded" };
+}
+
+/**
+ * Policy for an authenticated, user-triggered editable draft. The unattended
+ * policy above is unchanged; this only adds positively identified professional
+ * narrative prompts after the same control, legal, sensitive, and commitment
+ * checks have passed.
+ */
+export function classifyAssistedOpenApplicationQuestion(
+  field: OpenApplicationQuestion
+): OpenAnswerPolicy {
+  const automatic = classifyOpenApplicationQuestion(field);
+  if (automatic.eligible || automatic.reason !== "not_resume_grounded") {
+    return automatic;
+  }
+  return ASSISTED_PROFESSIONAL_TEXT_PATTERN.test(field.questionText)
+    ? { eligible: true, reason: "eligible_resume_grounded" }
+    : automatic;
 }
 
 function redactContactDetails(value: string) {
@@ -741,11 +805,14 @@ export async function generateOpenApplicationAnswers(
     const fieldId = field.fieldId.trim();
     duplicateIds.set(fieldId, (duplicateIds.get(fieldId) || 0) + 1);
   }
+  const classify =
+    input.mode === "assisted"
+      ? classifyAssistedOpenApplicationQuestion
+      : classifyOpenApplicationQuestion;
   const eligible = input.fields
     .filter(
       (field) =>
-        duplicateIds.get(field.fieldId.trim()) === 1 &&
-        classifyOpenApplicationQuestion(field).eligible
+        duplicateIds.get(field.fieldId.trim()) === 1 && classify(field).eligible
     )
     .slice(0, MAX_OPEN_ANSWER_FIELDS)
     .map((field) => ({

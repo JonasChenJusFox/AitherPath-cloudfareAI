@@ -379,8 +379,27 @@ describe("form-fill generated-answer durability regression", () => {
       source.indexOf("workflowSaveApplicationAnswers("),
       source.indexOf("workflowSaveApplicationAnswers(") + 300
     );
-    expect(saveCall).toContain("answer.payload.answers");
+    expect(saveCall).toContain("reusableAnswers");
     expect(saveCall).not.toContain("generatedAnswers");
+  });
+
+  it("keeps user-confirmed AI Auto drafts out of reusable account memory", () => {
+    const source = readFileSync(
+      new URL("./formFill.ts", import.meta.url),
+      "utf8"
+    );
+    const answerSection = source.slice(
+      source.indexOf("const answer = await waitForInterrupt<AnswerEvent>"),
+      source.indexOf("if (isSamePageStructuralAction(observed))")
+    );
+
+    expect(answerSection).toContain("answer.payload.nonReusableFieldIds");
+    expect(answerSection).toContain("const reusableAnswers");
+    expect(answerSection).toContain("!nonReusableFieldIds.has(fieldId)");
+    expect(answerSection).toContain(
+      "answers = { ...answers, ...answer.payload.answers }"
+    );
+    expect(answerSection).toContain("reusableAnswers,");
   });
 
   it("builds a bounded preview without exposing workflow identities or keys", () => {

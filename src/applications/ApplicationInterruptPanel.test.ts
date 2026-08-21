@@ -2,8 +2,15 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import {
+  aiAutoRequestBody,
+  answerStateWithField,
+  canApplyAiAutoAnswer,
+  canUseAiAuto,
   GeneratedAnswerPreviewList,
+  isAiAutoButtonDisabled,
   latestWaitingFields,
+  nonReusableFieldIdsForAnswers,
+  readAiAutoAnswer,
   retryGuidance
 } from "./ApplicationInterruptPanel";
 
@@ -93,6 +100,163 @@ describe("application question presentation", () => {
       label: "English (ENG)",
       question: "Language Skill(s) (Check all that apply)"
     });
+  });
+});
+
+describe("per-question AI Auto", () => {
+  it("disables drafting during both field generation and workflow actions", () => {
+    expect(isAiAutoButtonDisabled(null)).toBe(false);
+    expect(isAiAutoButtonDisabled(null, "loading")).toBe(true);
+    expect(isAiAutoButtonDisabled("answers", "success")).toBe(true);
+    expect(isAiAutoButtonDisabled("cancel")).toBe(true);
+  });
+
+  it("sends only the checkpoint capability and target field", () => {
+    expect(aiAutoRequestBody("interrupt-1", "why-role")).toEqual({
+      interruptId: "interrupt-1",
+      fieldId: "why-role"
+    });
+    expect(aiAutoRequestBody("interrupt-1", "why-role")).not.toHaveProperty(
+      "question"
+    );
+    expect(aiAutoRequestBody("interrupt-1", "why-role")).not.toHaveProperty(
+      "profile"
+    );
+  });
+
+  it("shows only for server-approved, non-sensitive text controls", () => {
+    expect(
+      canUseAiAuto({
+        fieldId: "why-role",
+        label: "Why this role?",
+        inputType: "textarea",
+        aiAutoEligible: true,
+        sensitive: false
+      })
+    ).toBe(true);
+    expect(
+      canUseAiAuto({
+        fieldId: "medical",
+        label: "Medical history",
+        inputType: "textarea",
+        aiAutoEligible: true,
+        sensitive: true
+      })
+    ).toBe(false);
+    expect(
+      canUseAiAuto({
+        fieldId: "language",
+        label: "Language",
+        inputType: "select",
+        aiAutoEligible: true
+      })
+    ).toBe(false);
+    expect(
+      canUseAiAuto({
+        fieldId: "legacy-question",
+        label: "Why this role?",
+        inputType: "textarea"
+      })
+    ).toBe(false);
+  });
+
+  it("accepts only a non-empty draft for the requested field", () => {
+    expect(
+      readAiAutoAnswer(
+        { fieldId: "why-role", answer: "  Resume-grounded draft.  " },
+        "why-role"
+      )
+    ).toBe("Resume-grounded draft.");
+    expect(() =>
+      readAiAutoAnswer(
+        { fieldId: "different-field", answer: "Wrong target" },
+        "why-role"
+      )
+    ).toThrow("invalid draft");
+    expect(() =>
+      readAiAutoAnswer({ fieldId: "why-role", answer: "   " }, "why-role")
+    ).toThrow("invalid draft");
+    expect(() =>
+      readAiAutoAnswer(
+        { fieldId: "why-role", answer: "x".repeat(1201) },
+        "why-role"
+      )
+    ).toThrow("invalid draft");
+  });
+
+  it("does not overwrite text edited while a draft request is in flight", () => {
+    expect(
+      canApplyAiAutoAnswer({
+        activeAnswerKey: "run-1:interrupt-1",
+        requestAnswerKey: "run-1:interrupt-1",
+        currentValue: "",
+        startingValue: ""
+      })
+    ).toBe(true);
+    expect(
+      canApplyAiAutoAnswer({
+        activeAnswerKey: "run-1:interrupt-1",
+        requestAnswerKey: "run-1:interrupt-1",
+        currentValue: "My own edit",
+        startingValue: ""
+      })
+    ).toBe(false);
+    expect(
+      canApplyAiAutoAnswer({
+        activeAnswerKey: "run-1:interrupt-2",
+        requestAnswerKey: "run-1:interrupt-1",
+        currentValue: "",
+        startingValue: ""
+      })
+    ).toBe(false);
+  });
+
+  it("updates only the requested answer", () => {
+    const existing = {
+      "first-question": "Keep this answer",
+      "second-question": "Old draft"
+    };
+    expect(
+      answerStateWithField(existing, "second-question", "New AI draft")
+    ).toEqual({
+      "first-question": "Keep this answer",
+      "second-question": "New AI draft"
+    });
+    expect(existing["second-question"]).toBe("Old draft");
+  });
+
+  it("marks only answered AI-assisted field IDs as non-reusable", () => {
+    const fieldIds = nonReusableFieldIdsForAnswers({
+      aiAssistedFieldIds: new Set([
+        "why-role",
+        "empty-draft",
+        "no-longer-on-page"
+      ]),
+      answers: {
+        "why-role": "My edited version of the AI draft",
+        "empty-draft": "   ",
+        "manual-answer": "Keep this reusable"
+      },
+      maximumFieldCount: 3
+    });
+
+    expect(fieldIds).toEqual(["why-role"]);
+    expect(fieldIds).not.toContain("My edited version of the AI draft");
+    expect(fieldIds).not.toContain("Why are you interested in this role?");
+  });
+
+  it("caps non-reusable metadata at the current field count", () => {
+    expect(
+      nonReusableFieldIdsForAnswers({
+        aiAssistedFieldIds: ["field-1", "field-2", "field-3"],
+        answers: {
+          "field-1": "One",
+          "field-2": "Two",
+          "field-3": "Three"
+        },
+        maximumFieldCount: 2
+      })
+    ).toEqual(["field-1", "field-2"]);
   });
 });
 

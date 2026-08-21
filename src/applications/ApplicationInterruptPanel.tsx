@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 type InterruptStatus =
   | "created"
@@ -27,7 +27,17 @@ type WaitingField = {
     | "verification";
   options?: string[];
   required?: boolean;
+  /** Server-authoritative, fail-closed eligibility for resume-grounded AI. */
+  aiAutoEligible?: boolean;
+  sensitive?: boolean;
 };
+
+type AiAutoFieldState = {
+  status: "loading" | "success" | "changed" | "error";
+  message?: string;
+};
+
+const MAX_AI_AUTO_ANSWER_LENGTH = 1200;
 
 type ApplicationPage = {
   pageIndex?: number;
@@ -133,6 +143,87 @@ function isMachineApplicationLabel(value?: string) {
   return /^(?:cards|questions?)\[[^\]]+\](?:\[[^\]]+\])+$/i.test(
     value?.trim() || ""
   );
+}
+
+/** The client never infers that a question is safe from its wording alone. */
+export function canUseAiAuto(field: WaitingField) {
+  return (
+    field.aiAutoEligible === true &&
+    field.sensitive !== true &&
+    (field.inputType === "text" || field.inputType === "textarea")
+  );
+}
+
+export function readAiAutoAnswer(
+  payload: unknown,
+  expectedFieldId: string
+): string {
+  if (!payload || typeof payload !== "object") {
+    throw new Error("AI Auto returned an invalid draft. Please try again.");
+  }
+  const data = payload as { fieldId?: unknown; answer?: unknown };
+  const answer = typeof data.answer === "string" ? data.answer.trim() : "";
+  if (
+    data.fieldId !== expectedFieldId ||
+    !answer ||
+    answer.length > MAX_AI_AUTO_ANSWER_LENGTH
+  ) {
+    throw new Error("AI Auto returned an invalid draft. Please try again.");
+  }
+  return answer;
+}
+
+export function canApplyAiAutoAnswer(input: {
+  activeAnswerKey: string;
+  requestAnswerKey: string;
+  currentValue: string;
+  startingValue: string;
+}) {
+  return (
+    input.activeAnswerKey === input.requestAnswerKey &&
+    input.currentValue === input.startingValue
+  );
+}
+
+export function isAiAutoButtonDisabled(
+  busyAction: string | null,
+  fieldStatus?: AiAutoFieldState["status"]
+) {
+  return busyAction !== null || fieldStatus === "loading";
+}
+
+export function aiAutoRequestBody(interruptId: string, fieldId: string) {
+  return { interruptId, fieldId };
+}
+
+export function answerStateWithField(
+  current: Readonly<Record<string, string>>,
+  fieldId: string,
+  value: string
+) {
+  return { ...current, [fieldId]: value };
+}
+
+export function nonReusableFieldIdsForAnswers(input: {
+  aiAssistedFieldIds: Iterable<string>;
+  answers: Readonly<Record<string, string>>;
+  maximumFieldCount: number;
+}) {
+  const maximumFieldCount =
+    Number.isSafeInteger(input.maximumFieldCount) && input.maximumFieldCount > 0
+      ? input.maximumFieldCount
+      : 0;
+  const fieldIds: string[] = [];
+  for (const fieldId of input.aiAssistedFieldIds) {
+    if (fieldIds.length >= maximumFieldCount) break;
+    if (
+      Object.hasOwn(input.answers, fieldId) &&
+      input.answers[fieldId]?.trim()
+    ) {
+      fieldIds.push(fieldId);
+    }
+  }
+  return fieldIds;
 }
 
 export function latestWaitingFields(application: ApplicationDetail) {
@@ -251,6 +342,11 @@ export function GeneratedAnswerPreviewList({
 export function ApplicationInterruptPanel({ enabled }: { enabled: boolean }) {
   const [applications, setApplications] = useState<ApplicationDetail[]>([]);
   const [answers, setAnswers] = useState<Record<string, string>>({});
+  const answersRef = useRef<Record<string, string>>({});
+  const aiAssistedFieldIds = useRef<Set<string>>(new Set());
+  const [aiAutoFields, setAiAutoFields] = useState<
+    Record<string, AiAutoFieldState>
+  >({});
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [collapsed, setCollapsed] = useState(false);
@@ -307,11 +403,106 @@ export function ApplicationInterruptPanel({ enabled }: { enabled: boolean }) {
     [application]
   );
   const answerKey = `${application?.run.runId || "idle"}:${application?.interrupt?.interruptId || "none"}`;
+  const activeAnswerKey = useRef(answerKey);
+  const mounted = useRef(true);
+  activeAnswerKey.current = answerKey;
 
   useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    activeAnswerKey.current = answerKey;
+    answersRef.current = {};
+    aiAssistedFieldIds.current = new Set();
     setAnswers({});
+    setAiAutoFields({});
     setRetryRequestedFor(null);
   }, [answerKey]);
+
+  const generateAiAutoAnswer = useCallback(
+    async (field: WaitingField) => {
+      if (!application || busyAction !== null || !canUseAiAuto(field)) return;
+      const requestAnswerKey = answerKey;
+      const startingValue = answersRef.current[field.fieldId] || "";
+      setAiAutoFields((current) => ({
+        ...current,
+        [field.fieldId]: { status: "loading" }
+      }));
+      try {
+        const { interruptId } = interruptBody(application);
+        const data = await requestData<unknown>(
+          `/api/applications/${encodeURIComponent(application.run.runId)}/answer-draft`,
+          {
+            method: "POST",
+            body: JSON.stringify(aiAutoRequestBody(interruptId, field.fieldId))
+          }
+        );
+        if (!mounted.current || activeAnswerKey.current !== requestAnswerKey) {
+          return;
+        }
+        const answer = readAiAutoAnswer(data, field.fieldId);
+        if (
+          !canApplyAiAutoAnswer({
+            activeAnswerKey: activeAnswerKey.current,
+            requestAnswerKey,
+            currentValue: answersRef.current[field.fieldId] || "",
+            startingValue
+          })
+        ) {
+          setAiAutoFields((current) => ({
+            ...current,
+            [field.fieldId]: {
+              status: "changed",
+              message:
+                "Your input changed while AI Auto was drafting, so it was not overwritten. Click AI Auto again to regenerate."
+            }
+          }));
+          return;
+        }
+        const nextAnswers = answerStateWithField(
+          answersRef.current,
+          field.fieldId,
+          answer
+        );
+        answersRef.current = nextAnswers;
+        aiAssistedFieldIds.current.add(field.fieldId);
+        setAnswers(nextAnswers);
+        setAiAutoFields((current) => ({
+          ...current,
+          [field.fieldId]: { status: "success" }
+        }));
+      } catch (generationError) {
+        if (!mounted.current || activeAnswerKey.current !== requestAnswerKey) {
+          return;
+        }
+        setAiAutoFields((current) => ({
+          ...current,
+          [field.fieldId]: {
+            status: "error",
+            message:
+              generationError instanceof Error
+                ? generationError.message
+                : "AI Auto could not draft this answer. Please try again."
+          }
+        }));
+      }
+    },
+    [answerKey, application, busyAction]
+  );
+
+  const updateAnswer = useCallback((fieldId: string, value: string) => {
+    const nextAnswers = answerStateWithField(
+      answersRef.current,
+      fieldId,
+      value
+    );
+    answersRef.current = nextAnswers;
+    setAnswers(nextAnswers);
+  }, []);
 
   const postAction = useCallback(
     async (action: string, body: Record<string, unknown> = {}) => {
@@ -466,66 +657,111 @@ export function ApplicationInterruptPanel({ enabled }: { enabled: boolean }) {
                   className="application-answer-form"
                   onSubmit={(event) => {
                     event.preventDefault();
-                    void postAction("answers", { answers });
+                    void postAction("answers", {
+                      answers,
+                      nonReusableFieldIds: nonReusableFieldIdsForAnswers({
+                        aiAssistedFieldIds: aiAssistedFieldIds.current,
+                        answers,
+                        maximumFieldCount: fields.length
+                      })
+                    });
                   }}
                 >
-                  {fields.map((field) => (
-                    <label key={field.fieldId}>
-                      <span>{field.label}</span>
-                      {field.reason && <small>{field.reason}</small>}
-                      {field.inputType === "select" ||
-                      field.inputType === "radio" ||
-                      field.inputType === "checkbox" ? (
-                        <select
-                          value={answers[field.fieldId] || ""}
-                          onChange={(event) =>
-                            setAnswers((current) => ({
-                              ...current,
-                              [field.fieldId]: event.target.value
-                            }))
-                          }
-                          required
-                          aria-label={field.label}
-                        >
-                          <option value="">Choose an answer</option>
-                          {(field.options?.length
-                            ? field.options
-                            : ["Yes", "No"]
-                          ).map((option) => (
-                            <option key={option} value={option}>
-                              {option}
-                            </option>
-                          ))}
-                        </select>
-                      ) : field.inputType === "text" ? (
-                        <input
-                          type="text"
-                          value={answers[field.fieldId] || ""}
-                          onChange={(event) =>
-                            setAnswers((current) => ({
-                              ...current,
-                              [field.fieldId]: event.target.value
-                            }))
-                          }
-                          required
-                          aria-label={field.label}
-                        />
-                      ) : (
-                        <textarea
-                          value={answers[field.fieldId] || ""}
-                          onChange={(event) =>
-                            setAnswers((current) => ({
-                              ...current,
-                              [field.fieldId]: event.target.value
-                            }))
-                          }
-                          required
-                          rows={3}
-                          aria-label={field.label}
-                        />
-                      )}
-                    </label>
-                  ))}
+                  {fields.map((field, index) => {
+                    const inputId = `application-answer-${index}`;
+                    const aiAutoState = aiAutoFields[field.fieldId];
+                    return (
+                      <div
+                        className="application-answer-field"
+                        key={field.fieldId}
+                      >
+                        <div className="application-answer-field-header">
+                          <label htmlFor={inputId}>{field.label}</label>
+                          {canUseAiAuto(field) && (
+                            <button
+                              type="button"
+                              className="application-ai-auto-action"
+                              onClick={() => void generateAiAutoAnswer(field)}
+                              disabled={isAiAutoButtonDisabled(
+                                busyAction,
+                                aiAutoState?.status
+                              )}
+                              aria-label={`AI Auto: ${field.label}`}
+                              aria-busy={aiAutoState?.status === "loading"}
+                            >
+                              {aiAutoState?.status === "loading"
+                                ? "Drafting…"
+                                : "AI Auto"}
+                            </button>
+                          )}
+                        </div>
+                        {field.reason && <small>{field.reason}</small>}
+                        {field.inputType === "select" ||
+                        field.inputType === "radio" ||
+                        field.inputType === "checkbox" ? (
+                          <select
+                            id={inputId}
+                            value={answers[field.fieldId] || ""}
+                            onChange={(event) =>
+                              updateAnswer(field.fieldId, event.target.value)
+                            }
+                            required
+                            aria-label={field.label}
+                          >
+                            <option value="">Choose an answer</option>
+                            {(field.options?.length
+                              ? field.options
+                              : ["Yes", "No"]
+                            ).map((option) => (
+                              <option key={option} value={option}>
+                                {option}
+                              </option>
+                            ))}
+                          </select>
+                        ) : field.inputType === "text" ? (
+                          <input
+                            id={inputId}
+                            type="text"
+                            value={answers[field.fieldId] || ""}
+                            onChange={(event) =>
+                              updateAnswer(field.fieldId, event.target.value)
+                            }
+                            required
+                            aria-label={field.label}
+                          />
+                        ) : (
+                          <textarea
+                            id={inputId}
+                            value={answers[field.fieldId] || ""}
+                            onChange={(event) =>
+                              updateAnswer(field.fieldId, event.target.value)
+                            }
+                            required
+                            rows={3}
+                            aria-label={field.label}
+                          />
+                        )}
+                        {aiAutoState?.status === "success" && (
+                          <output className="application-ai-auto-feedback is-success">
+                            AI draft added. Review or edit it before continuing.
+                          </output>
+                        )}
+                        {aiAutoState?.status === "error" && (
+                          <small
+                            className="application-ai-auto-feedback is-error"
+                            role="alert"
+                          >
+                            {aiAutoState.message}
+                          </small>
+                        )}
+                        {aiAutoState?.status === "changed" && (
+                          <output className="application-ai-auto-feedback is-changed">
+                            {aiAutoState.message}
+                          </output>
+                        )}
+                      </div>
+                    );
+                  })}
                   <small className="application-safety-note">
                     Answers resume only this application workflow. CAPTCHA codes
                     are never requested or stored.
@@ -535,6 +771,9 @@ export function ApplicationInterruptPanel({ enabled }: { enabled: boolean }) {
                     className="application-primary-action"
                     disabled={
                       busyAction !== null ||
+                      Object.values(aiAutoFields).some(
+                        (field) => field.status === "loading"
+                      ) ||
                       fields.length === 0 ||
                       fields.some((field) => !answers[field.fieldId]?.trim())
                     }

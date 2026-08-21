@@ -958,10 +958,12 @@ describe("application browser safety", () => {
       fieldId: "field-motivation",
       canonicalKey: null,
       sensitive: false,
+      aiAutoEligible: true,
       question: "Why do you love Java?",
       inputType: "textarea",
       required: false
     });
+    expect(waitingFieldFor(field, true)).not.toHaveProperty("aiAutoEligible");
 
     const optionalPlain = {
       ...field,
@@ -1032,6 +1034,7 @@ describe("application browser safety", () => {
       options: undefined,
       reason: expect.stringMatching(/type the option label/i)
     });
+    expect(waitingFieldFor(field)).not.toHaveProperty("aiAutoEligible");
   });
 
   it("treats an explicit answer as trusted even for a low-confidence custom question", () => {
@@ -1317,6 +1320,7 @@ describe("application browser safety", () => {
       canonicalKey: "demographics.gender",
       sensitive: true
     });
+    expect(waitingFieldFor(resolved)).not.toHaveProperty("aiAutoEligible");
   });
 
   it("does not accept a blank answer and still interrupts", () => {

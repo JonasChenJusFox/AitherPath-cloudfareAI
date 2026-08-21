@@ -368,16 +368,80 @@ body,
   gap: 10px;
 }
 
-.application-answer-form > label {
+.application-answer-field {
   display: grid;
   gap: 5px;
   font-size: 0.82rem;
   font-weight: 650;
 }
 
-.application-answer-form label small {
+.application-answer-field-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.application-answer-field-header label {
+  min-width: 0;
+}
+
+.application-answer-field > small,
+.application-ai-auto-feedback {
   color: var(--kumo-color-text-secondary, #6b7280);
+  font-size: 0.72rem;
   font-weight: 400;
+  line-height: 1.45;
+}
+
+.application-ai-auto-action {
+  min-height: 28px;
+  flex: 0 0 auto;
+  border: 1px solid rgb(37 99 235 / 34%);
+  border-radius: 999px;
+  padding: 4px 9px;
+  color: #1d4ed8;
+  background: linear-gradient(135deg, #eff6ff, #eef2ff);
+  font: inherit;
+  font-size: 0.7rem;
+  font-weight: 750;
+  cursor: pointer;
+}
+
+.application-ai-auto-action:hover:not(:disabled) {
+  border-color: rgb(37 99 235 / 58%);
+  background: linear-gradient(135deg, #dbeafe, #e0e7ff);
+}
+
+.application-ai-auto-action:focus-visible {
+  outline: 3px solid rgb(59 130 246 / 18%);
+  outline-offset: 2px;
+}
+
+.application-ai-auto-action:disabled {
+  cursor: wait;
+  opacity: 0.65;
+}
+
+[data-mode="dark"] .application-ai-auto-action {
+  color: #bfdbfe;
+  background: linear-gradient(
+    135deg,
+    rgb(30 64 175 / 28%),
+    rgb(67 56 202 / 22%)
+  );
+}
+
+.application-ai-auto-feedback.is-success {
+  color: #047857;
+}
+
+.application-ai-auto-feedback.is-error {
+  color: #b91c1c;
+}
+
+.application-ai-auto-feedback.is-changed {
+  color: #a16207;
 }
 
 .application-answer-form textarea,
