@@ -1087,7 +1087,7 @@ export class ChatAgent extends AIChatAgent<Env> {
             : undefined;
           const sensitive = field.sensitive === true;
           const aiAutoEligible =
-            field.sensitive === false &&
+            field.aiAutoEligible === true &&
             !sensitive &&
             Boolean(question) &&
             classifyAssistedOpenApplicationQuestion({

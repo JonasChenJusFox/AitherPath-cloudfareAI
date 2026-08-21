@@ -4,6 +4,7 @@ import {
   detectControlKind,
   expectedCheckState,
   matchControlOption,
+  matchInstitutionOption,
   normalizeDateValue,
   normalizeOptionText,
   parseMultiSelectValues,
@@ -102,6 +103,42 @@ describe("application control adapters", () => {
           "Canada"
         ]).option
       ).toBeNull();
+    });
+
+    it("matches a resume school with a campus or faculty suffix", () => {
+      expect(
+        matchInstitutionOption(
+          "New York University — Tandon School of Engineering, New York, NY",
+          [
+            "New York University Abu Dhabi",
+            "New York University",
+            "New York University Shanghai"
+          ]
+        )
+      ).toMatchObject({
+        option: { label: "New York University" },
+        strategy: "institution-alias",
+        ambiguous: false
+      });
+    });
+
+    it("matches a unique institution acronym but refuses equal aliases", () => {
+      expect(
+        matchInstitutionOption("NYU", [
+          "New York University",
+          "Yale University"
+        ])
+      ).toMatchObject({
+        option: { label: "New York University" },
+        strategy: "institution-alias",
+        ambiguous: false
+      });
+      expect(
+        matchInstitutionOption("ABC", [
+          "Alpha Beta College",
+          "Apple Bank College"
+        ])
+      ).toMatchObject({ ambiguous: true });
     });
   });
 

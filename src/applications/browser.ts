@@ -5,6 +5,7 @@ import {
   detectControlKind,
   expectedCheckState,
   matchControlOption,
+  matchInstitutionOption,
   normalizeDateValue,
   normalizeOptionText,
   parseMultiSelectValues,
@@ -1480,7 +1481,8 @@ async function fillLocator(
   page: Page,
   field: FormFieldDescriptor,
   value: string,
-  profile: ApplicantProfile
+  profile: ApplicantProfile,
+  canonicalKey?: FieldMapping["canonicalKey"]
 ): Promise<ApplicationOperation> {
   if (field.disabled || field.readOnly) {
     throw new Error("The control is disabled or read-only.");
@@ -1521,15 +1523,38 @@ async function fillLocator(
       )
     };
   } else if (kind === "native_select" || kind === "native_multiselect") {
-    const optionDetails =
+    const optionDetails: FormOptionDescriptor[] =
       field.optionDetails || (field.options || []).map((label) => ({ label }));
     const requested =
       kind === "native_multiselect"
         ? parseMultiSelectValues(value, optionDetails)
         : [value];
     const matches = requested.map((item) =>
-      matchControlOption(item, optionDetails)
+      canonicalKey === "education.school"
+        ? matchInstitutionOption(item, optionDetails)
+        : matchControlOption(item, optionDetails)
     );
+    if (
+      canonicalKey === "education.school" &&
+      matches.some((match) => !match.option || match.ambiguous) &&
+      /select\s+["“]?other\s*\(school\s+not\s+listed\)/i.test(
+        applicationQuestionText(field)
+      )
+    ) {
+      const other = optionDetails.findIndex((option) =>
+        /^other\s*\(school\s+not\s+listed\)/i.test(option.label.trim())
+      );
+      if (other >= 0 && !optionDetails[other]?.disabled) {
+        matches.splice(0, matches.length, {
+          target: value,
+          option: optionDetails[other],
+          index: other,
+          score: 1,
+          strategy: "exact-label",
+          ambiguous: false
+        });
+      }
+    }
     if (matches.some((match) => !match.option || match.ambiguous)) {
       throw new Error("No unambiguous option matched the saved answer.");
     }
@@ -2195,7 +2220,8 @@ export async function processApplicationPage(
             page,
             field.descriptor,
             field.value,
-            input.profile
+            input.profile,
+            field.mapping.canonicalKey
           )
         );
         filled += 1;

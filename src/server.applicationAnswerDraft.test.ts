@@ -18,7 +18,7 @@ describe("application AI answer-draft safety", () => {
       "private applicationList"
     );
 
-    expect(sanitizer).toContain("field.sensitive === false");
+    expect(sanitizer).toContain("field.aiAutoEligible === true");
     expect(sanitizer).toContain("!sensitive");
     expect(sanitizer).toContain("classifyAssistedOpenApplicationQuestion");
     expect(sanitizer).toContain(

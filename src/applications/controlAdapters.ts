@@ -132,6 +132,7 @@ export type OptionMatchStrategy =
   | "normalized"
   | "boolean-alias"
   | "token-overlap"
+  | "institution-alias"
   | "none";
 
 export type OptionMatch = {
@@ -274,6 +275,88 @@ export function matchControlOption(
     index: best.index,
     score: best.score,
     strategy: best.strategy,
+    ambiguous
+  };
+}
+
+const INSTITUTION_TOKEN =
+  /\b(?:university|college|institute|academy|polytechnic|conservatory)\b/i;
+const INSTITUTION_ACRONYM_STOP_WORDS = new Set([
+  "and",
+  "at",
+  "for",
+  "in",
+  "of",
+  "the"
+]);
+
+function institutionAcronym(value: string) {
+  return normalizeOptionText(value)
+    .split(" ")
+    .filter(
+      (token) => token.length > 0 && !INSTITUTION_ACRONYM_STOP_WORDS.has(token)
+    )
+    .map((token) => token[0])
+    .join("");
+}
+
+/**
+ * Matches a resume institution against a long ATS school catalog. Resume
+ * parsers often retain a campus, faculty, location, or acronym after the
+ * catalog's canonical institution name. Keep this separate from general
+ * option matching so the broader containment rule cannot affect legal or
+ * ordinary application selects.
+ */
+export function matchInstitutionOption(
+  target: string,
+  options: Array<string | ControlOption>
+): OptionMatch {
+  const ordinary = matchControlOption(target, options);
+  if (ordinary.option && !ordinary.ambiguous) return ordinary;
+
+  const normalizedTarget = normalizeOptionText(target);
+  const targetTokens = new Set(normalizedTarget.split(" ").filter(Boolean));
+  const targetAcronyms = new Set(
+    [...targetTokens].filter((token) => token.length >= 3 && token.length <= 8)
+  );
+  const candidates = options
+    .map(asControlOption)
+    .map((option, index) => {
+      const normalizedLabel = normalizeOptionText(option.label);
+      const labelTokens = normalizedLabel.split(" ").filter(Boolean);
+      const contained =
+        labelTokens.length >= 2 &&
+        INSTITUTION_TOKEN.test(normalizedLabel) &&
+        (normalizedTarget.includes(normalizedLabel) ||
+          normalizedLabel.includes(normalizedTarget));
+      const acronym = institutionAcronym(option.label);
+      const acronymMatch =
+        acronym.length >= 3 && targetAcronyms.has(acronym.toLowerCase());
+      return {
+        option,
+        index,
+        normalizedLength: normalizedLabel.length,
+        matched: contained || acronymMatch
+      };
+    })
+    .filter((candidate) => candidate.matched && !candidate.option.disabled)
+    .sort(
+      (left, right) =>
+        right.normalizedLength - left.normalizedLength ||
+        left.index - right.index
+    );
+  const best = candidates[0];
+  if (!best) return ordinary;
+  const second = candidates[1];
+  const ambiguous = Boolean(
+    second && second.normalizedLength === best.normalizedLength
+  );
+  return {
+    target,
+    option: best.option,
+    index: best.index,
+    score: 0.93,
+    strategy: "institution-alias",
     ambiguous
   };
 }
