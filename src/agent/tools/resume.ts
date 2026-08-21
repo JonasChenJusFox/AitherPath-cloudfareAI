@@ -6,6 +6,7 @@ import {
   resumeNaturalLanguagesSchema,
   normalizeResumeProfile
 } from "../../resume/schema";
+import { normalizeParsedNaturalLanguages } from "../../resume/naturalLanguages";
 import { safeToolExecution } from "../toolErrors";
 import type { AgentToolContext } from "../types";
 
@@ -49,11 +50,19 @@ const resumeResponseSchema = {
     summary: nullableString,
     naturalLanguages: {
       type: "array",
+      description:
+        "Natural/human languages explicitly claimed in the resume. Return one item per language.",
       items: {
         type: "object",
         additionalProperties: false,
         properties: {
-          name: { type: "string", minLength: 1, maxLength: 120 },
+          name: {
+            type: "string",
+            minLength: 1,
+            maxLength: 120,
+            description:
+              "Exactly one bare canonical English natural-language name, without proficiency or list separators."
+          },
           proficiency: nullableString,
           evidence: nullableString
         },
@@ -301,7 +310,7 @@ function normalizeModelProfile(value: unknown) {
         }
       : undefined,
     summary: optionalValue(raw.summary),
-    naturalLanguages,
+    naturalLanguages: normalizeParsedNaturalLanguages(naturalLanguages),
     skills,
     projects,
     education,
@@ -350,7 +359,11 @@ export function createResumeTools(context: AgentToolContext) {
   };
 }
 
-export async function parseResumeText(env: Env, request: unknown) {
+export async function parseResumeText(
+  env: Env,
+  request: unknown,
+  options: { signal?: AbortSignal } = {}
+) {
   const input = resumeParseRequestSchema.parse(request);
   const apiKey = env.OPENAI_API_KEY?.trim();
   if (!apiKey) {
@@ -367,7 +380,7 @@ export async function parseResumeText(env: Env, request: unknown) {
     {
       role: "system",
       content:
-        "Extract only information explicitly present in the resume. Include phone and LinkedIn, GitHub, or portfolio links when explicitly present. Extract naturalLanguages only when the resume explicitly claims a natural/human language or language proficiency; put only the language name in name and any fluency term in proficiency, and never put programming languages or technologies there. Do not invent dates, technologies, employers, languages, proficiency, or contact details. Return null for missing scalar values, empty arrays for missing lists, and omit incomplete project or experience records by returning an empty list entry only when the record is supported by the document."
+        "Extract only information explicitly present in the resume. Include phone and LinkedIn, GitHub, or portfolio links when explicitly present. Extract naturalLanguages only when the resume explicitly claims a natural/human language or language proficiency. Return exactly one naturalLanguages array item per language: name must be one bare canonical English natural-language name (for example English, Cantonese, or Mandarin), proficiency must contain any fluency term, and name must never combine multiple languages, include proficiency, or contain a section heading. Never put programming languages or technologies in naturalLanguages. Do not invent dates, technologies, employers, languages, proficiency, or contact details. Return null for missing scalar values, empty arrays for missing lists, and omit incomplete project or experience records by returning an empty list entry only when the record is supported by the document."
     },
     {
       role: "user",
@@ -379,7 +392,7 @@ export async function parseResumeText(env: Env, request: unknown) {
                 filename: input.fileName || "resume.pdf",
                 file_data: fileData,
                 ...(input.mediaType === "application/pdf"
-                  ? { detail: "low" }
+                  ? { detail: "high" }
                   : {})
               }
             ]
@@ -394,6 +407,7 @@ export async function parseResumeText(env: Env, request: unknown) {
 
   const response = await fetch("https://api.openai.com/v1/responses", {
     method: "POST",
+    signal: options.signal,
     headers: {
       Authorization: `Bearer ${apiKey}`,
       "Content-Type": "application/json"

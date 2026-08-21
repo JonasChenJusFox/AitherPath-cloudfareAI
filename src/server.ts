@@ -63,10 +63,21 @@ import { validateScheduledEmailRequest } from "./agent/scheduledEmail";
 import { indexMemory, retrieveRelevantMemories } from "./agent/memoryRag";
 import { indexResumeProfile } from "./resume/rag";
 import type { ResumeProfile } from "./resume/types";
+import {
+  awaitResumeMigrationOperation,
+  hasMatchingResumeMigrationIdentity,
+  mergeMigratedResumeLanguages,
+  needsResumeLanguageMigration,
+  resumeLanguageAnalysisVersionForProfile,
+  resumePdfDataUrl,
+  sha256ArrayBufferHex
+} from "./resume/languageMigration";
 import { buildApplicantProfile } from "./applications/profile";
 import {
   parseSavedAnswerMemory,
   savedAnswerFromWaitingField,
+  canPersistAsGlobalProfileValue,
+  canPersistAsReusableApplicationAnswer,
   serializeSavedAnswerMemory
 } from "./applications/savedAnswers";
 import {
@@ -191,6 +202,11 @@ type ScheduledEmailStatus =
   | "delivery_unknown"
   | "cancelled";
 
+const RESUME_LANGUAGE_MIGRATION_TIMEOUT_MS = 30_000;
+// Keeps the reconstructed data URL within resumeParseRequestSchema's 16 MB
+// bound (28-byte prefix plus four base64 bytes for each three raw bytes).
+const RESUME_LANGUAGE_MIGRATION_MAX_PDF_BYTES = 11_999_979;
+
 type ScheduledEmailRow = {
   schedule_id: string;
   workflow_id: string | null;
@@ -206,6 +222,14 @@ type ScheduledEmailRow = {
   approved_at: number;
   created_at: number;
   updated_at: number;
+};
+
+type StagedResumePdf = {
+  key: string;
+  name: string;
+  mediaType: "application/pdf";
+  contentHash: string;
+  updatedAt: number;
 };
 
 const APPLICATION_PROFILE_MEMORY_KEYS: Partial<
@@ -365,6 +389,7 @@ export class ChatAgent extends AIChatAgent<Env> {
   private gmailCookieHeader = "";
   private memoryOwnerName = "";
   private week3TablesReady = false;
+  private resumeLanguageMigrations = new Map<string, Promise<ResumeProfile>>();
 
   /**
    * Worker-internal Durable Object RPC used by the one-time signed migration
@@ -516,8 +541,18 @@ export class ChatAgent extends AIChatAgent<Env> {
         id TEXT PRIMARY KEY,
         profile_json TEXT NOT NULL,
         source_name TEXT,
+        language_analysis_version INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
+      )
+    `;
+
+    this.sql`
+      CREATE TABLE IF NOT EXISTS resume_language_migrations (
+        migration_key TEXT PRIMARY KEY,
+        status TEXT NOT NULL,
+        attempted_at INTEGER NOT NULL,
+        completed_at INTEGER
       )
     `;
 
@@ -698,6 +733,16 @@ export class ChatAgent extends AIChatAgent<Env> {
     );
     if (!resumeFileColumns.has("content_hash")) {
       this.sql`ALTER TABLE resume_files ADD COLUMN content_hash TEXT`;
+    }
+
+    const resumeProfileColumns = new Set(
+      this.sql<{ name: string }>`PRAGMA table_info(resume_profiles)`.map(
+        (column) => column.name
+      )
+    );
+    if (!resumeProfileColumns.has("language_analysis_version")) {
+      this
+        .sql`ALTER TABLE resume_profiles ADD COLUMN language_analysis_version INTEGER NOT NULL DEFAULT 0`;
     }
 
     const pageColumns = new Set(
@@ -1507,6 +1552,258 @@ export class ChatAgent extends AIChatAgent<Env> {
     return profile;
   }
 
+  /**
+   * Reparse one pre-versioned saved PDF before creating a new application.
+   * The attempt marker prevents a provider timeout or lost response from
+   * charging repeatedly when the user retries the start action.
+   */
+  private async maybeMigrateSavedResumeLanguages(): Promise<ResumeProfile> {
+    const snapshot = this.getResumeProfileSnapshotLocal();
+    if (!snapshot) return this.requireSavedResume();
+    if (
+      !needsResumeLanguageMigration(
+        snapshot.profile,
+        snapshot.languageAnalysisVersion
+      )
+    ) {
+      return snapshot.profile;
+    }
+
+    const resumeFile = this.getResumeFileLocal();
+    if (!resumeFile) {
+      throw new ApiError(
+        "VALIDATION_ERROR",
+        "The original resume PDF is unavailable for a one-time language refresh. Re-upload the resume before starting a new application.",
+        409
+      );
+    }
+
+    const deadline = Date.now() + RESUME_LANGUAGE_MIGRATION_TIMEOUT_MS;
+    let pdfBuffer: ArrayBuffer;
+    let verifiedContentHash: string;
+    let migrationKey: string;
+    try {
+      const object = await awaitResumeMigrationOperation(
+        () => this.env.RESUME_FILES.get(resumeFile.key),
+        deadline - Date.now()
+      );
+      if (!object) {
+        throw new ApiError(
+          "VALIDATION_ERROR",
+          "The saved resume PDF is no longer available. Re-upload it before starting a new application.",
+          409
+        );
+      }
+      if (object.size > RESUME_LANGUAGE_MIGRATION_MAX_PDF_BYTES) {
+        throw new ApiError(
+          "VALIDATION_ERROR",
+          "The saved resume PDF is too large to refresh safely. Re-upload a smaller PDF before starting a new application.",
+          409
+        );
+      }
+      pdfBuffer = await awaitResumeMigrationOperation(
+        () => object.arrayBuffer(),
+        deadline - Date.now()
+      );
+      verifiedContentHash = await awaitResumeMigrationOperation(
+        () => sha256ArrayBufferHex(pdfBuffer),
+        deadline - Date.now()
+      );
+      if (
+        resumeFile.contentHash &&
+        resumeFile.contentHash !== verifiedContentHash
+      ) {
+        throw new ApiError(
+          "VALIDATION_ERROR",
+          "The saved resume PDF no longer matches its profile. Re-upload it before starting a new application.",
+          409
+        );
+      }
+      migrationKey = await awaitResumeMigrationOperation(
+        () =>
+          sha256Hex({
+            profileJson: snapshot.profileJson,
+            profileUpdatedAt: snapshot.updatedAt,
+            resumeFileUpdatedAt: resumeFile.updatedAt,
+            resumeFileHash: verifiedContentHash
+          }),
+        deadline - Date.now()
+      );
+    } catch (error) {
+      if (error instanceof ApiError) throw error;
+      throw new ApiError(
+        "VALIDATION_ERROR",
+        "The saved resume could not be loaded for its language refresh. Re-upload it before starting a new application.",
+        409
+      );
+    }
+
+    const latest = this.getResumeProfileSnapshotLocal();
+    const latestFile = this.getResumeFileLocal();
+    if (
+      !latest ||
+      !latestFile ||
+      latest.profileJson !== snapshot.profileJson ||
+      latest.updatedAt !== snapshot.updatedAt ||
+      latest.languageAnalysisVersion !== snapshot.languageAnalysisVersion ||
+      latestFile.key !== resumeFile.key ||
+      latestFile.contentHash !== resumeFile.contentHash ||
+      latestFile.updatedAt !== resumeFile.updatedAt
+    ) {
+      throw new ApiError(
+        "VALIDATION_ERROR",
+        "The resume changed before its language refresh began. Start the application again with the current resume.",
+        409
+      );
+    }
+
+    const pending = this.resumeLanguageMigrations.get(migrationKey);
+    if (pending) return pending;
+
+    const migration = this.runSavedResumeLanguageMigration(
+      migrationKey,
+      snapshot,
+      resumeFile,
+      pdfBuffer,
+      verifiedContentHash,
+      deadline
+    );
+    this.resumeLanguageMigrations.set(migrationKey, migration);
+    try {
+      return await migration;
+    } finally {
+      if (this.resumeLanguageMigrations.get(migrationKey) === migration) {
+        this.resumeLanguageMigrations.delete(migrationKey);
+      }
+    }
+  }
+
+  private async runSavedResumeLanguageMigration(
+    migrationKey: string,
+    snapshot: NonNullable<
+      ReturnType<ChatAgent["getResumeProfileSnapshotLocal"]>
+    >,
+    resumeFile: NonNullable<ReturnType<ChatAgent["getResumeFileLocal"]>>,
+    pdfBuffer: ArrayBuffer,
+    verifiedContentHash: string,
+    deadline: number
+  ) {
+    const previous = this.sql<{ status: string }>`
+      SELECT status FROM resume_language_migrations
+      WHERE migration_key = ${migrationKey} LIMIT 1
+    `[0];
+    if (previous?.status === "complete") return snapshot.profile;
+    if (previous) {
+      throw new ApiError(
+        "VALIDATION_ERROR",
+        "The saved resume could not be refreshed automatically. Re-upload it before starting a new application.",
+        409
+      );
+    }
+
+    this.sql`
+      INSERT INTO resume_language_migrations (
+        migration_key, status, attempted_at, completed_at
+      ) VALUES (${migrationKey}, ${"started"}, ${Date.now()}, ${null})
+    `;
+
+    try {
+      const fileData = resumePdfDataUrl(pdfBuffer);
+      const parseTimeout = deadline - Date.now();
+      if (parseTimeout <= 0) {
+        throw new Error("Resume language migration deadline exceeded.");
+      }
+      const reparsed = await awaitResumeMigrationOperation(
+        () =>
+          parseResumeText(
+            this.env,
+            {
+              fileData,
+              fileName: resumeFile.name,
+              mediaType: resumeFile.mediaType
+            },
+            { signal: AbortSignal.timeout(parseTimeout) }
+          ),
+        parseTimeout
+      );
+      if (!hasMatchingResumeMigrationIdentity(snapshot.profile, reparsed)) {
+        throw new ApiError(
+          "VALIDATION_ERROR",
+          "The saved resume PDF could not be verified against its profile. Re-upload it before starting a new application.",
+          409
+        );
+      }
+      const migrated = mergeMigratedResumeLanguages(snapshot.profile, reparsed);
+
+      const latest = this.getResumeProfileSnapshotLocal();
+      const latestFile = this.getResumeFileLocal();
+      if (
+        !latest ||
+        !latestFile ||
+        latest.profileJson !== snapshot.profileJson ||
+        latest.updatedAt !== snapshot.updatedAt ||
+        latest.languageAnalysisVersion !== snapshot.languageAnalysisVersion ||
+        latestFile.key !== resumeFile.key ||
+        latestFile.contentHash !== resumeFile.contentHash ||
+        latestFile.updatedAt !== resumeFile.updatedAt
+      ) {
+        this.sql`
+          UPDATE resume_language_migrations
+          SET status = ${"superseded"}, completed_at = ${Date.now()}
+          WHERE migration_key = ${migrationKey} AND status = ${"started"}
+        `;
+        throw new ApiError(
+          "VALIDATION_ERROR",
+          "The resume changed during its language refresh. Start the application again with the current resume.",
+          409
+        );
+      }
+
+      this.ctx.storage.transactionSync(() => {
+        if (!resumeFile.contentHash) {
+          const updated = this.sql<{ id: string }>`
+            UPDATE resume_files SET content_hash = ${verifiedContentHash}
+            WHERE id = ${"default"}
+              AND object_key = ${resumeFile.key}
+              AND updated_at = ${resumeFile.updatedAt}
+              AND content_hash IS NULL
+            RETURNING id
+          `;
+          if (updated.length !== 1) {
+            throw new ApiError(
+              "VALIDATION_ERROR",
+              "The resume changed during its language refresh. Start the application again with the current resume.",
+              409
+            );
+          }
+        }
+        this.writeResumeProfileRowLocal(
+          migrated,
+          snapshot.sourceName,
+          Date.now()
+        );
+        this.sql`
+          UPDATE resume_language_migrations
+          SET status = ${"complete"}, completed_at = ${Date.now()}
+          WHERE migration_key = ${migrationKey} AND status = ${"started"}
+        `;
+      });
+      return migrated;
+    } catch (error) {
+      this.sql`
+        UPDATE resume_language_migrations
+        SET status = ${"failed"}, completed_at = ${Date.now()}
+        WHERE migration_key = ${migrationKey} AND status = ${"started"}
+      `;
+      if (error instanceof ApiError) throw error;
+      throw new ApiError(
+        "VALIDATION_ERROR",
+        "The saved resume could not be refreshed automatically. Re-upload it before starting a new application.",
+        409
+      );
+    }
+  }
+
   private async createRecommendedApplicationRun(request: Request) {
     const input = (await request.json()) as { evaluationId?: string };
     if (
@@ -1528,7 +1825,7 @@ export class ChatAgent extends AIChatAgent<Env> {
         404
       );
     }
-    const profile = this.requireSavedResume();
+    let profile = this.requireSavedResume();
     const currentResumeHash = await resumeVersionHash(
       profile,
       this.getResumeFileLocal()?.contentHash
@@ -1548,12 +1845,6 @@ export class ChatAgent extends AIChatAgent<Env> {
       );
     }
     const canonical = parseJobPostingUrl(posting.apply_url);
-    const policyProblem = recommendedEvaluationProblem(evaluation, {
-      userId: ownerId,
-      resumeHash: currentResumeHash,
-      jobContentHash: posting.content_hash,
-      canonicalApplyUrl: canonical.applyUrl
-    });
     const policyErrors = {
       wrong_owner: {
         message: "The saved job evaluation was not found for this account.",
@@ -1583,10 +1874,19 @@ export class ChatAgent extends AIChatAgent<Env> {
         status: 409
       }
     } as const;
-    if (policyProblem) {
-      const failure = policyErrors[policyProblem];
-      throw new ApiError("VALIDATION_ERROR", failure.message, failure.status);
-    }
+    const assertEvaluationPolicy = (resumeHash: string) => {
+      const policyProblem = recommendedEvaluationProblem(evaluation, {
+        userId: ownerId,
+        resumeHash,
+        jobContentHash: posting.content_hash,
+        canonicalApplyUrl: canonical.applyUrl
+      });
+      if (policyProblem) {
+        const failure = policyErrors[policyProblem];
+        throw new ApiError("VALIDATION_ERROR", failure.message, failure.status);
+      }
+    };
+    assertEvaluationPolicy(currentResumeHash);
     // recommendedEvaluationProblem already enforces this invariant; retain an
     // explicit narrowing guard before passing the value into workflow state.
     if (evaluation.score === null) {
@@ -1596,6 +1896,18 @@ export class ChatAgent extends AIChatAgent<Env> {
         409
       );
     }
+    const existing = this.activeApplicationForUrl(canonical.applyUrl);
+    if (existing) return existing;
+
+    profile = await this.maybeMigrateSavedResumeLanguages();
+    const migratedResumeHash = await resumeVersionHash(
+      profile,
+      this.getResumeFileLocal()?.contentHash
+    );
+    // A recovered language claim changes the evaluation-bound resume. Never
+    // continue from the validation performed against the pre-migration hash.
+    assertEvaluationPolicy(migratedResumeHash);
+
     let currentPosting: ResolvedJobPosting;
     try {
       currentPosting = await resolveJobPostingFromUrl(
@@ -1619,8 +1931,42 @@ export class ChatAgent extends AIChatAgent<Env> {
         409
       );
     }
-    const existing = this.activeApplicationForUrl(canonical.applyUrl);
-    if (existing) return existing;
+
+    const finalResume = this.getResumeProfileSnapshotLocal();
+    if (!finalResume) {
+      throw new ApiError(
+        "VALIDATION_ERROR",
+        "The saved resume is no longer available. Upload it again before applying.",
+        409
+      );
+    }
+    const finalResumeFile = this.getResumeFileLocal();
+    const finalResumeHash = await resumeVersionHash(
+      finalResume.profile,
+      finalResumeFile?.contentHash
+    );
+    const confirmedResume = this.getResumeProfileSnapshotLocal();
+    const confirmedResumeFile = this.getResumeFileLocal();
+    if (
+      !confirmedResume ||
+      confirmedResume.profileJson !== finalResume.profileJson ||
+      confirmedResume.updatedAt !== finalResume.updatedAt ||
+      confirmedResume.languageAnalysisVersion !==
+        finalResume.languageAnalysisVersion ||
+      confirmedResumeFile?.key !== finalResumeFile?.key ||
+      confirmedResumeFile?.contentHash !== finalResumeFile?.contentHash ||
+      confirmedResumeFile?.updatedAt !== finalResumeFile?.updatedAt
+    ) {
+      throw new ApiError(
+        "VALIDATION_ERROR",
+        "The resume changed while the application was being prepared. Start the application again with the current resume.",
+        409
+      );
+    }
+    assertEvaluationPolicy(finalResumeHash);
+
+    const concurrentExisting = this.activeApplicationForUrl(canonical.applyUrl);
+    if (concurrentExisting) return concurrentExisting;
     const runId = crypto.randomUUID();
     await this.startApplicationWorkflow({
       runId,
@@ -1659,10 +2005,13 @@ export class ChatAgent extends AIChatAgent<Env> {
     }
     const existing = this.activeApplicationForUrl(canonical.applyUrl);
     if (existing) return existing;
+    await this.maybeMigrateSavedResumeLanguages();
     const resolved = await resolveJobPostingFromUrl(
       this.env,
       canonical.hostedUrl
     ).catch(() => null);
+    const concurrentExisting = this.activeApplicationForUrl(canonical.applyUrl);
+    if (concurrentExisting) return concurrentExisting;
     const ownerId = this.name.replace(/^resume:/, "");
     const runId = crypto.randomUUID();
     await this.startApplicationWorkflow({
@@ -2212,34 +2561,61 @@ export class ChatAgent extends AIChatAgent<Env> {
     return { cancelled: true, runId };
   }
 
-  private getResumeProfileLocal(): ResumeProfile | null {
+  private getResumeProfileSnapshotLocal() {
     this.ensureWeek3Tables();
-    const rows = this.sql<{ profile_json: string }>`
-      SELECT profile_json FROM resume_profiles WHERE id = ${"default"} LIMIT 1
-    `;
-    if (!rows[0]) return null;
+    const row = this.sql<{
+      profile_json: string;
+      source_name: string | null;
+      language_analysis_version: number;
+      updated_at: number;
+    }>`
+      SELECT profile_json, source_name, language_analysis_version, updated_at
+      FROM resume_profiles WHERE id = ${"default"} LIMIT 1
+    `[0];
+    if (!row) return null;
     try {
-      return JSON.parse(rows[0].profile_json) as ResumeProfile;
+      return {
+        profile: JSON.parse(row.profile_json) as ResumeProfile,
+        profileJson: row.profile_json,
+        sourceName: row.source_name || undefined,
+        languageAnalysisVersion: row.language_analysis_version,
+        updatedAt: row.updated_at
+      };
     } catch {
       return null;
     }
   }
 
-  private saveResumeProfileLocal(profile: ResumeProfile, sourceName?: string) {
-    this.ensureWeek3Tables();
+  private getResumeProfileLocal(): ResumeProfile | null {
+    return this.getResumeProfileSnapshotLocal()?.profile || null;
+  }
+
+  private writeResumeProfileRowLocal(
+    profile: ResumeProfile,
+    sourceName: string | undefined,
+    updatedAt: number
+  ) {
     const existing = this.sql<{ created_at: number }>`
       SELECT created_at FROM resume_profiles WHERE id = ${"default"} LIMIT 1
     `;
-    const now = Date.now();
     this.sql`
       INSERT OR REPLACE INTO resume_profiles (
-        id, profile_json, source_name, created_at, updated_at
+        id, profile_json, source_name, language_analysis_version,
+        created_at, updated_at
       ) VALUES (
         ${"default"}, ${JSON.stringify(profile)}, ${sourceName || null},
-        ${existing[0]?.created_at || now}, ${now}
+        ${resumeLanguageAnalysisVersionForProfile(profile)},
+        ${existing[0]?.created_at || updatedAt}, ${updatedAt}
       )
     `;
     return profile;
+  }
+
+  private saveResumeProfileLocal(profile: ResumeProfile, sourceName?: string) {
+    this.ensureWeek3Tables();
+    return this.ctx.storage.transactionSync(() =>
+      this.writeResumeProfileRowLocal(profile, sourceName, Date.now())
+    );
   }
 
   private getResumeFileLocal() {
@@ -2248,22 +2624,24 @@ export class ChatAgent extends AIChatAgent<Env> {
       file_name: string;
       media_type: string;
       content_hash: string | null;
-    }>`SELECT object_key, file_name, media_type, content_hash FROM resume_files WHERE id = ${"default"} LIMIT 1`[0];
+      updated_at: number;
+    }>`SELECT object_key, file_name, media_type, content_hash, updated_at FROM resume_files WHERE id = ${"default"} LIMIT 1`[0];
     return row && row.media_type === "application/pdf"
       ? {
           key: row.object_key,
           name: row.file_name,
           mediaType: "application/pdf" as const,
-          contentHash: row.content_hash || undefined
+          contentHash: row.content_hash || undefined,
+          updatedAt: row.updated_at
         }
       : undefined;
   }
 
-  private async saveResumeFileLocal(input: {
+  private async stageResumePdfLocal(input: {
     fileData: string;
     fileName?: string;
     mediaType?: string;
-  }) {
+  }): Promise<StagedResumePdf> {
     if ((input.mediaType || "application/pdf") !== "application/pdf") {
       throw new Error("Only PDF resume files can be saved.");
     }
@@ -2279,11 +2657,14 @@ export class ChatAgent extends AIChatAgent<Env> {
       .slice(0, 16)
       .map((byte) => byte.toString(16).padStart(2, "0"))
       .join("");
-    const objectKey = `${ownerHash}/resume.pdf`;
     const fileDigest = await crypto.subtle.digest("SHA-256", bytes);
     const contentHash = [...new Uint8Array(fileDigest)]
       .map((byte) => byte.toString(16).padStart(2, "0"))
       .join("");
+    // Never overwrite the object referenced by the committed SQLite snapshot.
+    // A failed upload can leave an unreferenced immutable object, but it cannot
+    // change the PDF attached to the previously committed resume.
+    const objectKey = `${ownerHash}/resumes/${contentHash}.pdf`;
     const fileName = (input.fileName || "resume.pdf").replace(
       /[^a-zA-Z0-9._ -]/g,
       "_"
@@ -2292,15 +2673,37 @@ export class ChatAgent extends AIChatAgent<Env> {
       httpMetadata: { contentType: "application/pdf" },
       customMetadata: { originalName: fileName }
     });
-    this.sql`
-      INSERT OR REPLACE INTO resume_files (
-        id, object_key, file_name, media_type, content_hash, updated_at
-      ) VALUES (
-        ${"default"}, ${objectKey}, ${fileName}, ${"application/pdf"},
-        ${contentHash}, ${Date.now()}
-      )
-    `;
-    return this.getResumeFileLocal();
+    return {
+      key: objectKey,
+      name: fileName,
+      mediaType: "application/pdf",
+      contentHash,
+      updatedAt: Date.now()
+    };
+  }
+
+  private commitParsedResumeSnapshotLocal(
+    profile: ResumeProfile,
+    sourceName: string | undefined,
+    file: StagedResumePdf
+  ) {
+    this.ensureWeek3Tables();
+    return this.ctx.storage.transactionSync(() => {
+      const saved = this.writeResumeProfileRowLocal(
+        profile,
+        sourceName,
+        file.updatedAt
+      );
+      this.sql`
+        INSERT OR REPLACE INTO resume_files (
+          id, object_key, file_name, media_type, content_hash, updated_at
+        ) VALUES (
+          ${"default"}, ${file.key}, ${file.name}, ${file.mediaType},
+          ${file.contentHash}, ${file.updatedAt}
+        )
+      `;
+      return saved;
+    });
   }
 
   private resumeOwnerName() {
@@ -3149,17 +3552,27 @@ If there is no durable profile fact, return an empty memories array.`,
             const profile = await parseResumeText(this.env, input);
             let saved: ResumeProfile;
             try {
-              saved = await this.saveSharedResumeProfile(
-                profile,
-                input.fileName
-              );
               if (input.fileData) {
-                await this.saveResumeFileLocal({
+                const stagedFile = await this.stageResumePdfLocal({
                   fileData: input.fileData,
                   fileName: input.fileName,
                   mediaType: input.mediaType
                 });
+                saved = this.commitParsedResumeSnapshotLocal(
+                  profile,
+                  input.fileName,
+                  stagedFile
+                );
+              } else {
+                saved = this.saveResumeProfileLocal(profile, input.fileName);
               }
+              // Vectorize is a derived index. Run it only after the source of
+              // truth (profile + PDF pointer) has committed atomically.
+              await indexResumeProfile(
+                this.env,
+                this.resumeOwnerName(),
+                saved
+              ).catch(() => false);
             } catch (error) {
               console.error("Resume profile storage failed", error);
               return errorJson(
@@ -4302,23 +4715,26 @@ If there is no durable profile fact, return an empty memories array.`,
       const field = fieldsById.get(fieldId);
       if (!field || !value.trim()) continue;
       const canonicalKey = field.canonicalKey ?? null;
-      try {
-        const savedAnswer = savedAnswerFromWaitingField(field, value, {
-          sourceOrigin
-        });
-        const memory = await serializeSavedAnswerMemory(savedAnswer);
-        await this.saveMemoryForOwner(ownerName, memory.key, memory.value);
-        savedKeys.push(memory.key);
-      } catch {
-        // A persistence/embedding outage must not trap an already-confirmed
-        // answer inside the workflow. The current run still resumes safely.
+      if (canPersistAsReusableApplicationAnswer(field)) {
+        try {
+          const savedAnswer = savedAnswerFromWaitingField(field, value, {
+            sourceOrigin
+          });
+          const memory = await serializeSavedAnswerMemory(savedAnswer);
+          await this.saveMemoryForOwner(ownerName, memory.key, memory.value);
+          savedKeys.push(memory.key);
+        } catch {
+          // A persistence/embedding outage must not trap an already-confirmed
+          // answer inside the workflow. The current run still resumes safely.
+        }
       }
 
       // Standard facts receive an exact profile key as well, so a repeated
       // ATS can fill them even when Vectorize retrieval is temporarily down.
-      const profileKey = canonicalKey
-        ? APPLICATION_PROFILE_MEMORY_KEYS[canonicalKey]
-        : undefined;
+      const profileKey =
+        canPersistAsGlobalProfileValue(field) && canonicalKey
+          ? APPLICATION_PROFILE_MEMORY_KEYS[canonicalKey]
+          : undefined;
       if (profileKey) {
         try {
           await this.saveMemoryForOwner(ownerName, profileKey, value.trim());

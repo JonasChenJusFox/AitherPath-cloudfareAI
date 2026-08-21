@@ -2,6 +2,9 @@ import { describe, expect, it } from "vitest";
 import {
   APPLICATION_ANSWER_MEMORY_PREFIX,
   applicationAnswerMemoryKey,
+  applicationQuestionText,
+  canPersistAsGlobalProfileValue,
+  canPersistAsReusableApplicationAnswer,
   normalizeApplicationQuestion,
   parseSavedAnswerMemory,
   savedAnswerFromWaitingField,
@@ -47,6 +50,59 @@ function answer(
 }
 
 describe("saved application answer matching", () => {
+  it("uses the shared prompt rather than one native-radio option as its identity", () => {
+    expect(
+      applicationQuestionText({
+        ...field("Yes"),
+        type: "radio",
+        controlKind: "radio",
+        sectionHeading: "United States",
+        questionText: "Are you authorized to work?",
+        currentValue: "Yes"
+      })
+    ).toBe("United States Are you authorized to work?");
+  });
+
+  it("does not reuse a grouped radio answer across different sections", () => {
+    const candidate = answer(
+      "United States Are you authorized to work?",
+      "Yes",
+      "work.authorization",
+      { answerScope: "radio_group", sensitive: true }
+    );
+    const canada = {
+      ...field("Yes"),
+      type: "radio",
+      controlKind: "radio" as const,
+      sectionHeading: "Canada",
+      questionText: "Are you authorized to work?",
+      currentValue: "Yes"
+    };
+
+    expect(
+      selectSavedAnswer(canada, "work.authorization", [candidate])
+    ).toBeUndefined();
+  });
+
+  it("rejects legacy per-option radio memory even when canonical key and prompt match", () => {
+    const question = "United States Are you authorized to work?";
+    const legacy = answer(question, "No", "work.authorization", {
+      sensitive: true
+    });
+    const grouped = {
+      ...field("Yes"),
+      type: "radio",
+      controlKind: "radio" as const,
+      sectionHeading: "United States",
+      questionText: "Are you authorized to work?",
+      currentValue: "Yes"
+    };
+
+    expect(
+      selectSavedAnswer(grouped, "work.authorization", [legacy])
+    ).toBeUndefined();
+  });
+
   it("reuses an exact user-confirmed canonical answer across sites", () => {
     const candidate = answer(
       "What is your gender identity?",
@@ -166,6 +222,150 @@ describe("saved application answer matching", () => {
       createdAt: 123,
       updatedAt: 123
     });
+  });
+
+  it("stores grouped radio memory under a prompt-bound versioned identity", async () => {
+    const waitingField: ApplicationWaitingField = {
+      fieldId: "radio-group-us-auth",
+      label: "Are you authorized to work?",
+      question: "United States Are you authorized to work?",
+      reason: "This sensitive answer requires user confirmation.",
+      canonicalKey: "work.authorization",
+      answerScope: "radio_group",
+      sensitive: true,
+      inputType: "radio",
+      options: ["Yes", "No"],
+      required: true
+    };
+    const saved = savedAnswerFromWaitingField(waitingField, "Yes", {
+      now: 321
+    });
+    const memory = await serializeSavedAnswerMemory(saved);
+    const legacyKey = await applicationAnswerMemoryKey(
+      "work.authorization",
+      waitingField.question!
+    );
+
+    expect(saved.answerScope).toBe("radio_group");
+    expect(memory.key).not.toBe(legacyKey);
+    expect(memory.key).toBe(
+      await applicationAnswerMemoryKey(
+        "work.authorization",
+        waitingField.question!,
+        "radio_group"
+      )
+    );
+    expect(parseSavedAnswerMemory(memory)?.answerScope).toBe("radio_group");
+    expect(canPersistAsGlobalProfileValue(waitingField)).toBe(false);
+    expect(canPersistAsReusableApplicationAnswer(waitingField)).toBe(false);
+
+    const samePrompt = {
+      ...field("Yes"),
+      type: "radio",
+      controlKind: "radio" as const,
+      sectionHeading: "United States",
+      questionText: "Are you authorized to work?",
+      currentValue: "Yes"
+    };
+    expect(
+      selectSavedAnswer(samePrompt, "work.authorization", [
+        parseSavedAnswerMemory(memory)!
+      ])
+    ).toBeUndefined();
+  });
+
+  it("does not persist or reuse a sensitive grouped radio across application runs", () => {
+    const sensitiveGroup: ApplicationWaitingField = {
+      fieldId: "radio-group-work-auth",
+      label:
+        "Are you authorized to work in the country for which you are applying?",
+      question:
+        "Work Authorization Are you authorized to work in the country for which you are applying?",
+      reason: "This sensitive answer requires user confirmation.",
+      canonicalKey: "work.authorization",
+      answerScope: "radio_group",
+      sensitive: true,
+      inputType: "radio",
+      options: ["Yes", "No"],
+      required: true
+    };
+    const candidate = answer(sensitiveGroup.question!, "Yes", null, {
+      answerScope: "radio_group",
+      // Even a stale or incorrectly unmarked candidate must be rejected when
+      // the current mapping identifies the radio group as sensitive.
+      sensitive: false
+    });
+    const samePromptWithoutCanonicalKey = {
+      ...field("Yes"),
+      type: "radio",
+      controlKind: "radio" as const,
+      sectionHeading: "Work Authorization",
+      questionText:
+        "Are you authorized to work in the country for which you are applying?",
+      currentValue: "Yes"
+    };
+
+    expect(canPersistAsReusableApplicationAnswer(sensitiveGroup)).toBe(false);
+    expect(canPersistAsGlobalProfileValue(sensitiveGroup)).toBe(false);
+    expect(
+      selectSavedAnswer(
+        samePromptWithoutCanonicalKey,
+        null,
+        [candidate],
+        0.88,
+        true
+      )
+    ).toBeUndefined();
+    expect(
+      selectSavedAnswer(samePromptWithoutCanonicalKey, null, [
+        { ...candidate, sensitive: true }
+      ])
+    ).toBeUndefined();
+  });
+
+  it("keeps prompt-bound reuse for non-sensitive grouped radios", () => {
+    const question = "AI Notetaker Do you consent to an AI notetaker?";
+    const candidate = answer(question, "Yes, I consent", null, {
+      answerScope: "radio_group",
+      sensitive: false
+    });
+    const descriptor = {
+      ...field("Yes, I consent"),
+      type: "radio",
+      controlKind: "radio" as const,
+      sectionHeading: "AI Notetaker",
+      questionText: "Do you consent to an AI notetaker?",
+      currentValue: "Yes, I consent"
+    };
+    const waitingField: ApplicationWaitingField = {
+      fieldId: "radio-group-ai-notetaker",
+      label: descriptor.questionText,
+      question,
+      reason: "A verified answer is required.",
+      canonicalKey: null,
+      answerScope: "radio_group",
+      sensitive: false,
+      inputType: "radio",
+      options: ["Yes, I consent", "No, I do not consent"],
+      required: true
+    };
+
+    expect(canPersistAsReusableApplicationAnswer(waitingField)).toBe(true);
+    expect(selectSavedAnswer(descriptor, null, [candidate])?.value).toBe(
+      "Yes, I consent"
+    );
+  });
+
+  it("continues to permit global profile persistence for non-radio answers", () => {
+    expect(
+      canPersistAsGlobalProfileValue({
+        fieldId: "available-date",
+        label: "Available date",
+        reason: "A verified answer is required.",
+        canonicalKey: "work.availableDate",
+        inputType: "date"
+      })
+    ).toBe(true);
   });
 
   it("reads and clamps optional RAG similarity from the MemoryEntry", async () => {

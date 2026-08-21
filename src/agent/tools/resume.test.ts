@@ -76,6 +76,7 @@ describe("resume upload payloads", () => {
       )
     );
     vi.stubGlobal("fetch", fetchMock);
+    const signal = new AbortController().signal;
 
     try {
       const profile = await parseResumeText(
@@ -87,7 +88,8 @@ describe("resume upload payloads", () => {
           fileData: "data:application/pdf;base64,JVBERi0xLjQ=",
           mediaType: "application/pdf",
           fileName: "resume.pdf"
-        }
+        },
+        { signal }
       );
 
       const requestBody = JSON.parse(
@@ -96,7 +98,11 @@ describe("resume upload payloads", () => {
       expect(requestBody.input[1].content[0].file_data).toBe(
         "data:application/pdf;base64,JVBERi0xLjQ="
       );
-      expect(requestBody.input[1].content[0].detail).toBe("low");
+      expect(requestBody.input[1].content[0].detail).toBe("high");
+      expect(fetchMock.mock.calls[0]?.[1]?.signal).toBe(signal);
+      expect(requestBody.input[0].content).toContain(
+        "exactly one naturalLanguages array item per language"
+      );
       expect(requestBody.text.format.type).toBe("json_schema");
       expect(requestBody.text.format.schema.required).toContain(
         "naturalLanguages"
@@ -104,6 +110,10 @@ describe("resume upload payloads", () => {
       expect(
         requestBody.text.format.schema.properties.experience.items.required
       ).toEqual(expect.arrayContaining(["startDate", "endDate"]));
+      expect(
+        requestBody.text.format.schema.properties.naturalLanguages.items
+          .properties.name.description
+      ).toContain("one bare canonical English natural-language name");
       expect(profile.name).toBe("Jonas Chen");
       expect(profile.naturalLanguages).toEqual([
         {
@@ -115,6 +125,65 @@ describe("resume upload payloads", () => {
       expect(profile.skills[0]?.name).toBe("TypeScript");
       expect(profile.experience[0]?.startDate).toBe("2024-01");
       expect(profile.experience[0]?.endDate).toBe("2026-06");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("normalizes combined names and proficiency modifiers before saving", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            status: "completed",
+            output_text: JSON.stringify({
+              naturalLanguages: [
+                {
+                  name: "English (Native), Java - expert, Cantonese and Mandarin Chinese - fluent",
+                  proficiency: null,
+                  evidence: "Languages section"
+                },
+                {
+                  name: "English Literature expertise",
+                  proficiency: null,
+                  evidence: "Education"
+                },
+                {
+                  name: "Visual Basic",
+                  proficiency: null,
+                  evidence: "Skills"
+                }
+              ],
+              skills: [],
+              projects: [],
+              education: [],
+              experience: []
+            })
+          })
+        )
+      )
+    );
+
+    try {
+      const profile = await parseResumeText(
+        { OPENAI_API_KEY: "test-key" } as Env,
+        { text: "A".repeat(100), fileName: "resume.txt" }
+      );
+
+      expect(profile.naturalLanguages).toEqual([
+        {
+          name: "English",
+          proficiency: "Native",
+          evidence: "Languages section"
+        },
+        { name: "Cantonese", evidence: "Languages section" },
+        {
+          name: "Mandarin",
+          proficiency: "fluent",
+          evidence: "Languages section"
+        }
+      ]);
     } finally {
       vi.unstubAllGlobals();
     }

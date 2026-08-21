@@ -6,6 +6,7 @@ import {
   expectedCheckState,
   matchControlOption,
   normalizeDateValue,
+  normalizeOptionText,
   parseMultiSelectValues,
   verifyControlState,
   type ActualControlState,
@@ -23,6 +24,7 @@ import {
 } from "./repeatableSections";
 import {
   applicationQuestionText,
+  isPromptBoundNativeRadio,
   parseSavedAnswerMemory,
   selectSavedAnswer
 } from "./savedAnswers";
@@ -725,6 +727,65 @@ function fieldLabel(field: FormFieldDescriptor) {
   );
 }
 
+/**
+ * Native radio options are discovered as individual controls so each option
+ * can retain its stable DOM locator and field ID. Treat options that share a
+ * name (or fallback locator) and question as one logical answer at the HITL
+ * boundary without changing those durable control identities.
+ */
+function nativeRadioGroupKey(field: FormFieldDescriptor) {
+  if (!isPromptBoundNativeRadio(field)) {
+    return undefined;
+  }
+  const controlIdentity = clean(field.name) || clean(field.locatorHint);
+  const questionIdentity = [field.sectionHeading, field.questionText]
+    .map((value) => clean(value))
+    .filter(Boolean)
+    .join(" ")
+    .normalize("NFKC")
+    .toLowerCase();
+  return controlIdentity && questionIdentity
+    ? `${controlIdentity}\n${questionIdentity}`
+    : undefined;
+}
+
+function nativeRadioGroupAnswerId(field: FormFieldDescriptor) {
+  const groupKey = nativeRadioGroupKey(field);
+  return groupKey ? `radio-group-${hashString(groupKey)}` : undefined;
+}
+
+function nativeRadioGroupOptions(fields: ResolvedField[]) {
+  return fields
+    .map(({ descriptor }) =>
+      clean(descriptor.label || descriptor.ariaLabel || descriptor.currentValue)
+    )
+    .filter(
+      (option, index, options) =>
+        Boolean(option) &&
+        options.findIndex(
+          (candidate) => candidate.toLowerCase() === option.toLowerCase()
+        ) === index
+    );
+}
+
+/**
+ * Return the prompt-bound current-run answer for every member of a native
+ * radio group. Legacy per-option answers intentionally fall through to one
+ * fresh grouped HITL question instead of crossing a changed legal prompt.
+ */
+export function currentRunAnswerForDescriptor(
+  descriptor: FormFieldDescriptor,
+  answers: Record<string, string>
+) {
+  const groupAnswerId = nativeRadioGroupAnswerId(descriptor);
+  if (!groupAnswerId) return answers[descriptor.fieldId];
+
+  // The group ID includes the normalized shared prompt. Do not reuse legacy
+  // per-option IDs here: a dynamic ATS can keep the same radio controls while
+  // changing the legal question they represent.
+  return answers[groupAnswerId]?.trim() || undefined;
+}
+
 function waitingInputType(
   field: FormFieldDescriptor
 ): ApplicationWaitingField["inputType"] {
@@ -923,7 +984,11 @@ export function waitingFieldFor(
           : "No verified profile value is available.";
   return {
     fieldId: field.descriptor.fieldId,
-    label: fieldLabel(field.descriptor),
+    label:
+      field.descriptor.type?.toLowerCase() === "radio" &&
+      clean(field.descriptor.questionText)
+        ? clean(field.descriptor.questionText)
+        : fieldLabel(field.descriptor),
     reason: hasLargeOptionSet
       ? `${baseReason} Type the option label shown by the application.`
       : baseReason,
@@ -941,6 +1006,70 @@ export function waitingFieldFor(
   };
 }
 
+/** Collapse native radio options into one user-facing application question. */
+export function waitingFieldsForResolvedFields(
+  fields: ResolvedField[],
+  fillFailures: ReadonlySet<string> = new Set<string>()
+) {
+  const waitingFields: ApplicationWaitingField[] = [];
+  const visitedRadioGroups = new Set<string>();
+
+  for (const field of fields) {
+    const groupKey = nativeRadioGroupKey(field.descriptor);
+    if (!groupKey) {
+      const waiting = waitingFieldFor(
+        field,
+        fillFailures.has(field.descriptor.fieldId)
+      );
+      if (waiting) waitingFields.push(waiting);
+      continue;
+    }
+    if (visitedRadioGroups.has(groupKey)) continue;
+    visitedRadioGroups.add(groupKey);
+
+    const group = fields.filter(
+      (candidate) => nativeRadioGroupKey(candidate.descriptor) === groupKey
+    );
+    const waitingGroup = group
+      .map((candidate) =>
+        waitingFieldFor(
+          candidate,
+          fillFailures.has(candidate.descriptor.fieldId)
+        )
+      )
+      .filter((candidate): candidate is ApplicationWaitingField =>
+        Boolean(candidate)
+      );
+    if (waitingGroup.length === 0) continue;
+
+    // The representative supplies display metadata only. Canonical identity
+    // and sensitivity are reconciled across the complete option group below.
+    const representative = waitingGroup[0];
+    const question = clean(group[0]?.descriptor.questionText);
+    const questionIdentity = applicationQuestionText(group[0].descriptor);
+    const canonicalKeys = new Set(
+      group.map((candidate) => candidate.mapping.canonicalKey ?? null)
+    );
+    const canonicalKey =
+      canonicalKeys.size === 1 ? [...canonicalKeys][0] : null;
+    waitingFields.push({
+      ...representative,
+      fieldId:
+        nativeRadioGroupAnswerId(group[0].descriptor) || representative.fieldId,
+      label: question || representative.label,
+      ...(questionIdentity ? { question: questionIdentity } : {}),
+      canonicalKey,
+      answerScope: "radio_group",
+      inputType: "radio",
+      options: nativeRadioGroupOptions(group),
+      required: group.some((candidate) => candidate.descriptor.required),
+      sensitive: group.some((candidate) => candidate.mapping.sensitive)
+    });
+  }
+
+  return waitingFields;
+}
+
 /** Resolve repeatable education/work fields from the matching resume row. */
 export function profileValueForDescriptor(
   profile: ApplicantProfile,
@@ -949,6 +1078,9 @@ export function profileValueForDescriptor(
 ) {
   const languageAnswer = languageMatrixAnswer(profile.resume, descriptor);
   if (languageAnswer !== undefined) return languageAnswer;
+  // A global profile scalar cannot prove which prompt/jurisdiction produced
+  // it. Grouped radio answers are reused only through prompt-bound memory.
+  if (isPromptBoundNativeRadio(descriptor)) return undefined;
   const index = descriptor.repeatIndex;
   if (index !== undefined && descriptor.repeatKind === "education") {
     const item = profile.resume.education[index];
@@ -1104,16 +1236,138 @@ export function expectedCheckStateForField(
   field: Pick<FormFieldDescriptor, "label" | "ariaLabel" | "currentValue">,
   value: string
 ) {
+  if (kind === "radio") {
+    const normalizedValue = normalizeOptionText(value);
+    const selected = [field.label, field.ariaLabel, field.currentValue]
+      .filter((candidate): candidate is string => Boolean(candidate?.trim()))
+      .some((candidate) => normalizeOptionText(candidate) === normalizedValue);
+    return {
+      checked: selected,
+      reason: selected
+        ? ("option-match" as const)
+        : ("option-mismatch" as const)
+    };
+  }
   const isBooleanAnswer = /^(?:yes|no|true|false|1|0|on|off)$/i.test(
     value.trim()
   );
-  const matchNamedOption = kind === "radio" || !isBooleanAnswer;
+  const matchNamedOption = !isBooleanAnswer;
   return expectedCheckState({
     kind,
     value,
     optionLabel: matchNamedOption ? field.label || field.ariaLabel : undefined,
     optionValue: matchNamedOption ? field.currentValue : undefined
   });
+}
+
+/**
+ * Resolve each native radio as one option group before browser interaction.
+ * The selected value must identify exactly one option without fuzzy overlap;
+ * otherwise every member is returned as missing so the group is asked once.
+ */
+export function normalizeResolvedNativeRadioGroups(fields: ResolvedField[]) {
+  const normalized = fields.map((field) => ({
+    ...field,
+    mapping: { ...field.mapping }
+  }));
+  const indexesByGroup = new Map<string, number[]>();
+  normalized.forEach((field, index) => {
+    const key = nativeRadioGroupKey(field.descriptor);
+    if (!key) return;
+    const indexes = indexesByGroup.get(key) || [];
+    indexes.push(index);
+    indexesByGroup.set(key, indexes);
+  });
+
+  for (const indexes of indexesByGroup.values()) {
+    const group = indexes.map((index) => normalized[index]);
+    const values = group
+      .map((field) => field.value?.trim())
+      .filter((value): value is string => Boolean(value));
+    if (values.length === 0) continue;
+    const uniqueValues = values.filter(
+      (value, index, all) =>
+        all.findIndex(
+          (candidate) =>
+            normalizeOptionText(candidate) === normalizeOptionText(value)
+        ) === index
+    );
+    const options = group.map(({ descriptor }) => ({
+      label: clean(descriptor.label || descriptor.ariaLabel),
+      value: descriptor.currentValue,
+      disabled: descriptor.disabled
+    }));
+    // The shared answer must identify exactly one sibling. The generic option
+    // matcher intentionally reports ambiguity only for fuzzy token overlap,
+    // so evaluate every sibling independently here to also reject duplicate
+    // exact labels, normalized labels, values, and boolean aliases.
+    const matches =
+      uniqueValues.length === 1 && group.every(shouldFillResolvedField)
+        ? options.flatMap((option) => {
+            const candidate = matchControlOption(uniqueValues[0], [option]);
+            return candidate.option &&
+              !candidate.ambiguous &&
+              candidate.strategy !== "token-overlap"
+              ? [candidate.option]
+              : [];
+          })
+        : [];
+    const selectedOption = matches.length === 1 ? matches[0] : undefined;
+    const selectedValue = selectedOption?.label || selectedOption?.value;
+
+    for (const index of indexes) {
+      const field = normalized[index];
+      normalized[index] = selectedValue
+        ? { ...field, value: selectedValue }
+        : {
+            ...field,
+            value: undefined,
+            mapping: {
+              ...field.mapping,
+              confidence: 0,
+              requiresUser: true,
+              valueSource: "missing"
+            }
+          };
+    }
+  }
+
+  return normalized;
+}
+
+/**
+ * Select the intended native-radio option before verifying its siblings. A
+ * radio cannot be unchecked through a normal user action, so checking the
+ * target first is what safely clears a previously selected sibling.
+ */
+export function resolvedFieldsInFillOrder(fields: ResolvedField[]) {
+  const ordered = [...fields];
+  const indexesByRadioGroup = new Map<string, number[]>();
+  fields.forEach((field, index) => {
+    const key = nativeRadioGroupKey(field.descriptor);
+    if (!key) return;
+    const indexes = indexesByRadioGroup.get(key) || [];
+    indexes.push(index);
+    indexesByRadioGroup.set(key, indexes);
+  });
+
+  for (const indexes of indexesByRadioGroup.values()) {
+    const members = indexes.map((index) => fields[index]);
+    members.sort((left, right) => {
+      const desired = (field: ResolvedField) =>
+        shouldFillResolvedField(field) &&
+        expectedCheckStateForField("radio", field.descriptor, field.value)
+          .checked === true
+          ? 0
+          : 1;
+      return desired(left) - desired(right);
+    });
+    indexes.forEach((index, position) => {
+      ordered[index] = members[position];
+    });
+  }
+
+  return ordered;
 }
 
 async function inspectHumanChallenge(page: Page) {
@@ -1787,14 +2041,15 @@ export async function processApplicationPage(
           const descriptor = descriptors.find(
             (field) => field.fieldId === mapping.fieldId
           );
+          if (!descriptor) return false;
           return (
-            !languageMatrixTarget(descriptor || {}) &&
-            !answers[mapping.fieldId] &&
+            !languageMatrixTarget(descriptor) &&
+            !currentRunAnswerForDescriptor(descriptor, answers) &&
             (mapping.requiresUser ||
               !profileValueForDescriptor(
                 input.profile,
                 mapping.canonicalKey,
-                descriptor || {}
+                descriptor
               ))
           );
         })
@@ -1851,10 +2106,11 @@ export async function processApplicationPage(
         ]);
       }
     }
-    const fields: ResolvedField[] = mappings.map((mapping) => {
+    const unresolvedRadioFields: ResolvedField[] = mappings.map((mapping) => {
       const descriptor = descriptors.find(
         (field) => field.fieldId === mapping.fieldId
       )!;
+      const currentAnswer = currentRunAnswerForDescriptor(descriptor, answers);
       const reusableAnswer = languageMatrixTarget(descriptor)
         ? undefined
         : selectSavedAnswer(
@@ -1862,12 +2118,13 @@ export async function processApplicationPage(
             mapping.canonicalKey,
             retrievedCandidatesByFieldId.get(mapping.fieldId) ||
               baseSavedAnswerCandidates,
-            0.84
+            0.84,
+            mapping.sensitive
           );
       const baseField = resolveApplicationField(
         descriptor,
         mapping,
-        answers[mapping.fieldId],
+        currentAnswer,
         profileValueForDescriptor(
           input.profile,
           mapping.canonicalKey,
@@ -1880,7 +2137,7 @@ export async function processApplicationPage(
       return resolveApplicationField(
         descriptor,
         mapping,
-        answers[mapping.fieldId],
+        currentAnswer,
         profileValueForDescriptor(
           input.profile,
           mapping.canonicalKey,
@@ -1894,6 +2151,7 @@ export async function processApplicationPage(
         )
       );
     });
+    const fields = normalizeResolvedNativeRadioGroups(unresolvedRadioFields);
 
     // Bind state-changing clicks to the page as it was observed before this
     // invocation mutates any field values. Otherwise an approved page would
@@ -1921,7 +2179,7 @@ export async function processApplicationPage(
     const errors: string[] = [];
     const operations: ApplicationOperation[] = [];
     const fillFailures = new Set<string>();
-    for (const field of fields) {
+    for (const field of resolvedFieldsInFillOrder(fields)) {
       if (!shouldFillResolvedField(field)) continue;
       const startedAt = Date.now();
       try {
@@ -1951,11 +2209,7 @@ export async function processApplicationPage(
     }
 
     let currentFingerprint = await fingerprint(page, descriptors);
-    const waitingFields = fields
-      .map((field) =>
-        waitingFieldFor(field, fillFailures.has(field.descriptor.fieldId))
-      )
-      .filter((field): field is ApplicationWaitingField => Boolean(field));
+    const waitingFields = waitingFieldsForResolvedFields(fields, fillFailures);
     const interruption = waitingFields.length
       ? {
           kind: "questions" as const,

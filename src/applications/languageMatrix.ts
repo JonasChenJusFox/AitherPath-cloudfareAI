@@ -1,4 +1,10 @@
 import type { ResumeProfile } from "../resume/types";
+import {
+  naturalLanguageAliasesForTarget,
+  normalizeNaturalLanguageName,
+  strictNaturalLanguagesFromSkills,
+  structuredNaturalLanguageClaims
+} from "../resume/naturalLanguages";
 import type { FormFieldDescriptor } from "./types";
 
 export type LanguageMatrixTarget = {
@@ -61,32 +67,6 @@ const LEVER_LANGUAGE_LABELS: Record<
   other: { code: "und", name: "Other", special: "other" }
 };
 
-const LANGUAGE_CODE_ALIASES: Record<string, string[]> = {
-  ase: ["american sign language", "asl"],
-  cmn: ["mandarin", "mandarin chinese"],
-  fas: ["farsi", "persian"],
-  fil: ["filipino"],
-  hbs: ["serbo croatian", "bosnian croatian serbian"],
-  mya: ["burmese", "myanmar"],
-  nld: ["dutch", "flemish"],
-  pes: ["farsi", "persian"],
-  tgl: ["tagalog"],
-  yue: ["cantonese", "cantonese chinese"],
-  zho: ["chinese"],
-  bfi: ["british sign language", "bsl"],
-  ben: ["bengali", "bangla"]
-};
-
-function normalizeLanguageName(value: string) {
-  return value
-    .normalize("NFKD")
-    .replace(/\p{M}/gu, "")
-    .toLowerCase()
-    .replace(/\b(?:language|dialect)\b/g, " ")
-    .replace(/[^a-z0-9]+/g, " ")
-    .trim();
-}
-
 function normalizeLeverLabel(value: string) {
   return value
     .normalize("NFKC")
@@ -103,7 +83,7 @@ function languageDisplayName(code: string) {
       fallback: "code"
     }).of(code.toLowerCase());
     if (!displayName) return null;
-    const normalized = normalizeLanguageName(displayName);
+    const normalized = normalizeNaturalLanguageName(displayName);
     return normalized && normalized !== code.toLowerCase() ? displayName : null;
   } catch {
     return null;
@@ -149,11 +129,8 @@ function targetFromLabel(label: string) {
   const displayName = languageDisplayName(code);
   if (!displayName) return null;
 
-  const normalizedName = normalizeLanguageName(name);
-  const recognizedNames = [
-    normalizeLanguageName(displayName),
-    ...(LANGUAGE_CODE_ALIASES[code] || []).map(normalizeLanguageName)
-  ].filter(Boolean);
+  const normalizedName = normalizeNaturalLanguageName(name);
+  const recognizedNames = naturalLanguageAliasesForTarget(code, displayName);
   const matchesCode = recognizedNames.some(
     (candidate) => normalizedName === candidate
   );
@@ -200,21 +177,20 @@ export function languageMatrixTarget(
 
 function targetAliases(target: Pick<LanguageMatrixTarget, "code" | "name">) {
   const displayName = languageDisplayName(target.code);
-  const configuredAliases = LANGUAGE_CODE_ALIASES[target.code];
-  return [
-    target.name,
-    ...(configuredAliases || (displayName ? [displayName] : []))
-  ]
-    .map(normalizeLanguageName)
-    .filter(
-      (value, index, all) => Boolean(value) && all.indexOf(value) === index
-    );
+  return naturalLanguageAliasesForTarget(
+    target.code,
+    displayName || target.name
+  );
 }
 
 function explicitlyListedLanguageNames(resume: ResumeProfile) {
-  return (resume.naturalLanguages || [])
-    .map((language) => normalizeLanguageName(language.name))
-    .filter(Boolean);
+  const structured = structuredNaturalLanguageClaims(
+    resume.naturalLanguages || []
+  );
+  return [
+    ...structured.names,
+    ...strictNaturalLanguagesFromSkills(resume.skills)
+  ].filter((value, index, values) => values.indexOf(value) === index);
 }
 
 export function languageMatrixAnswer(
@@ -223,8 +199,9 @@ export function languageMatrixAnswer(
 ) {
   const target = languageMatrixTarget(field);
   if (!target) return undefined;
-  // Profiles from before structured language extraction are deliberately not
-  // inferred from skills or prose. Starting Auto Apply requires a fresh parse.
+  // Profiles from before structured language extraction remain blocked. A
+  // present-but-empty/malformed new field may use only strict whole-skill
+  // aliases to recover model output that landed in the wrong array.
   if (resume.naturalLanguages === undefined) return undefined;
   if (target.special === "not_disclosed") {
     // Lever requires at least one checkbox. If the resume lists no language,
@@ -237,15 +214,13 @@ export function languageMatrixAnswer(
     const knownTargets = Object.values(LEVER_LANGUAGE_LABELS).filter(
       (candidate) => !candidate.special
     );
-    const hasUnlistedLanguage = (resume.naturalLanguages || []).some(
-      (language) => {
-        const candidate = normalizeLanguageName(language.name);
-        return !knownTargets.some((known) =>
+    const hasUnlistedLanguage = explicitlyListedLanguageNames(resume).some(
+      (candidate) =>
+        !knownTargets.some((known) =>
           targetAliases({ code: known.code, name: known.name }).some(
             (alias) => candidate === alias
           )
-        );
-      }
+        )
     );
     return hasUnlistedLanguage ? target.yesOption : target.noOption;
   }

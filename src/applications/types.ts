@@ -227,6 +227,8 @@ export type FieldMapping = {
 export type SavedApplicationAnswer = {
   answerId: string;
   canonicalKey: CanonicalProfileKey | null;
+  /** Prompt-bound scope used by native radio groups. Legacy answers omit it. */
+  answerScope?: "radio_group";
   question: string;
   normalizedQuestion: string;
   value: string;
@@ -265,6 +267,8 @@ export type ApplicationWaitingField = {
   fieldId: string;
   label: string;
   reason: string;
+  /** Prevents a grouped radio choice from becoming a global profile scalar. */
+  answerScope?: "radio_group";
   /** Internal semantic identity used to save/retrieve a confirmed answer. */
   canonicalKey?: CanonicalProfileKey | null;
   /** Sensitive answers require exact-key reuse; fuzzy RAG reuse is forbidden. */

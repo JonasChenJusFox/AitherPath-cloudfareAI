@@ -130,6 +130,178 @@ describe("ATS natural-language matrix", () => {
     expect(languageMatrixAnswer(profile, checkbox("Other"))).toBe("No");
   });
 
+  it("splits combined structured values and removes controlled proficiency modifiers", () => {
+    const profile = resume({
+      naturalLanguages: [
+        { name: "English (Native)" },
+        { name: "Cantonese, Mandarin Chinese - fluent" }
+      ]
+    });
+
+    expect(languageMatrixAnswer(profile, checkbox("English (ENG)"))).toBe(
+      "Yes"
+    );
+    expect(languageMatrixAnswer(profile, checkbox("Cantonese (CANT)"))).toBe(
+      "Yes"
+    );
+    expect(languageMatrixAnswer(profile, checkbox("Mandarin (MAN)"))).toBe(
+      "Yes"
+    );
+    expect(
+      languageMatrixAnswer(profile, checkbox("Choose not to disclose"))
+    ).toBe("No");
+    expect(languageMatrixAnswer(profile, checkbox("Other"))).toBe("No");
+  });
+
+  it("splits a whitespace-only sequence only when the entire value is known languages", () => {
+    const profile = resume({
+      naturalLanguages: [{ name: "English Cantonese Mandarin" }]
+    });
+
+    expect(languageMatrixAnswer(profile, checkbox("English (ENG)"))).toBe(
+      "Yes"
+    );
+    expect(languageMatrixAnswer(profile, checkbox("Cantonese (CANT)"))).toBe(
+      "Yes"
+    );
+    expect(languageMatrixAnswer(profile, checkbox("Mandarin (MAN)"))).toBe(
+      "Yes"
+    );
+  });
+
+  it("uses only strict whole-skill language aliases when structured extraction found none", () => {
+    const profile = resume({
+      naturalLanguages: [],
+      skills: [
+        { name: "English" },
+        { name: "Cantonese - native" },
+        { name: "Mandarin Chinese" }
+      ]
+    });
+
+    expect(languageMatrixAnswer(profile, checkbox("English (ENG)"))).toBe(
+      "Yes"
+    );
+    expect(languageMatrixAnswer(profile, checkbox("Cantonese (CANT)"))).toBe(
+      "Yes"
+    );
+    expect(languageMatrixAnswer(profile, checkbox("Mandarin (MAN)"))).toBe(
+      "Yes"
+    );
+    expect(
+      languageMatrixAnswer(profile, checkbox("Choose not to disclose"))
+    ).toBe("No");
+    expect(languageMatrixAnswer(profile, checkbox("Other"))).toBe("No");
+  });
+
+  it("keeps recognized language parts when a combined skill also lists known technologies", () => {
+    const profile = resume({
+      naturalLanguages: [],
+      skills: [{ name: "English, Cantonese, Mandarin, Java" }]
+    });
+
+    expect(languageMatrixAnswer(profile, checkbox("English (ENG)"))).toBe(
+      "Yes"
+    );
+    expect(languageMatrixAnswer(profile, checkbox("Cantonese (CANT)"))).toBe(
+      "Yes"
+    );
+    expect(languageMatrixAnswer(profile, checkbox("Mandarin (MAN)"))).toBe(
+      "Yes"
+    );
+  });
+
+  it("falls back to strict skills when structured values have no recognizable language", () => {
+    const profile = resume({
+      naturalLanguages: [{ name: "English Literature" }],
+      skills: [{ name: "Cantonese" }]
+    });
+
+    expect(languageMatrixAnswer(profile, checkbox("English (ENG)"))).toBe("No");
+    expect(languageMatrixAnswer(profile, checkbox("Cantonese (CANT)"))).toBe(
+      "Yes"
+    );
+  });
+
+  it("augments a partial structured extraction with strict language skills", () => {
+    const profile = resume({
+      naturalLanguages: [{ name: "English" }],
+      skills: [{ name: "Cantonese" }, { name: "Mandarin Chinese" }]
+    });
+
+    expect(languageMatrixAnswer(profile, checkbox("English (ENG)"))).toBe(
+      "Yes"
+    );
+    expect(languageMatrixAnswer(profile, checkbox("Cantonese (CANT)"))).toBe(
+      "Yes"
+    );
+    expect(languageMatrixAnswer(profile, checkbox("Mandarin (MAN)"))).toBe(
+      "Yes"
+    );
+  });
+
+  it("parses a language section prefix and leading proficiency modifiers", () => {
+    const profile = resume({
+      naturalLanguages: [
+        { name: "Languages: Native English, Fluent Cantonese, Fluent Mandarin" }
+      ]
+    });
+
+    expect(languageMatrixAnswer(profile, checkbox("English (ENG)"))).toBe(
+      "Yes"
+    );
+    expect(languageMatrixAnswer(profile, checkbox("Cantonese (CANT)"))).toBe(
+      "Yes"
+    );
+    expect(languageMatrixAnswer(profile, checkbox("Mandarin (MAN)"))).toBe(
+      "Yes"
+    );
+  });
+
+  it("keeps trusted ISO languages outside the Lever list as Other", () => {
+    const profile = resume({
+      naturalLanguages: [{ name: "Thai" }, { name: "Greek" }]
+    });
+
+    expect(languageMatrixAnswer(profile, checkbox("Other"))).toBe("Yes");
+    expect(
+      languageMatrixAnswer(profile, checkbox("Choose not to disclose"))
+    ).toBe("No");
+  });
+
+  it("treats reasonable structured unlisted languages and dialects as Other", () => {
+    const profile = resume({
+      naturalLanguages: [
+        { name: "Shanghainese", proficiency: "Native" },
+        { name: "Quechua dialect", proficiency: "Conversational" }
+      ]
+    });
+
+    expect(languageMatrixAnswer(profile, checkbox("Other"))).toBe("Yes");
+    expect(
+      languageMatrixAnswer(profile, checkbox("Choose not to disclose"))
+    ).toBe("No");
+    expect(languageMatrixAnswer(profile, checkbox("Mandarin (MAN)"))).toBe(
+      "No"
+    );
+  });
+
+  it("does not trust unknown skill text as an unlisted natural language", () => {
+    const profile = resume({
+      naturalLanguages: [],
+      skills: [
+        { name: "Shanghainese" },
+        { name: "Kubernetes" },
+        { name: "Strong stakeholder management" }
+      ]
+    });
+
+    expect(languageMatrixAnswer(profile, checkbox("Other"))).toBe("No");
+    expect(
+      languageMatrixAnswer(profile, checkbox("Choose not to disclose"))
+    ).toBe("Yes");
+  });
+
   it("does not infer language answers from legacy skills", () => {
     const legacy = resume({
       skills: [{ name: "English" }, { name: "Java" }]
@@ -167,6 +339,128 @@ describe("ATS natural-language matrix", () => {
     expect(languageMatrixAnswer(profile, checkbox("Swedish (SWE)"))).toBe("No");
   });
 
+  it("rejects programming skills, partial prose, and broad Chinese aliases", () => {
+    const profile = resume({
+      naturalLanguages: [],
+      skills: [
+        { name: "Java" },
+        { name: "Go" },
+        { name: "R" },
+        { name: "TypeScript" },
+        { name: "English Literature" }
+      ]
+    });
+
+    expect(languageMatrixAnswer(profile, checkbox("English (ENG)"))).toBe("No");
+    expect(languageMatrixAnswer(profile, checkbox("Mandarin (MAN)"))).toBe(
+      "No"
+    );
+    expect(languageMatrixAnswer(profile, checkbox("Cantonese (CANT)"))).toBe(
+      "No"
+    );
+    expect(languageMatrixAnswer(profile, checkbox("Other"))).toBe("No");
+
+    const chinese = resume({
+      naturalLanguages: [],
+      skills: [{ name: "Chinese" }]
+    });
+    expect(languageMatrixAnswer(chinese, checkbox("Mandarin (MAN)"))).toBe(
+      "No"
+    );
+    expect(languageMatrixAnswer(chinese, checkbox("Cantonese (CANT)"))).toBe(
+      "No"
+    );
+    expect(languageMatrixAnswer(chinese, checkbox("Other"))).toBe("Yes");
+  });
+
+  it("drops programming and literature values even if the parser put them in naturalLanguages", () => {
+    const profile = resume({
+      naturalLanguages: [
+        { name: "Java - expert" },
+        { name: "Go (expert)" },
+        { name: "R expertise" },
+        { name: "TypeScript professional experience" },
+        { name: "Visual Basic" },
+        { name: "BASIC" },
+        { name: "Swift" },
+        { name: "Ruby" },
+        { name: "Kotlin" },
+        { name: "Scala" },
+        { name: "MATLAB" },
+        { name: "English Literature expertise" },
+        { name: "Node.js" },
+        { name: ".NET" },
+        { name: "React" },
+        { name: "AWS" },
+        { name: "English communication" }
+      ]
+    });
+
+    expect(languageMatrixAnswer(profile, checkbox("English (ENG)"))).toBe("No");
+    expect(languageMatrixAnswer(profile, checkbox("Other"))).toBe("No");
+    expect(
+      languageMatrixAnswer(profile, checkbox("Choose not to disclose"))
+    ).toBe("Yes");
+  });
+
+  it("does not treat generic structured text or dotted technologies as Other", () => {
+    const profile = resume({
+      naturalLanguages: [
+        { name: "Docker" },
+        { name: "Kubernetes" },
+        { name: "AWS" },
+        { name: "React" },
+        { name: "Node.js" },
+        { name: ".NET" },
+        { name: "Strong stakeholder management" },
+        { name: "Software engineering experience" }
+      ]
+    });
+
+    expect(languageMatrixAnswer(profile, checkbox("Other"))).toBe("No");
+    expect(
+      languageMatrixAnswer(profile, checkbox("Choose not to disclose"))
+    ).toBe("Yes");
+  });
+
+  it("keeps valid languages when a combined model value also contains rejected skills", () => {
+    const profile = resume({
+      naturalLanguages: [
+        { name: "English, Java - expert" },
+        { name: "TypeScript and Mandarin" },
+        { name: "English Literature / Cantonese" }
+      ]
+    });
+
+    expect(languageMatrixAnswer(profile, checkbox("English (ENG)"))).toBe(
+      "Yes"
+    );
+    expect(languageMatrixAnswer(profile, checkbox("Mandarin (MAN)"))).toBe(
+      "Yes"
+    );
+    expect(languageMatrixAnswer(profile, checkbox("Cantonese (CANT)"))).toBe(
+      "Yes"
+    );
+    expect(languageMatrixAnswer(profile, checkbox("Other"))).toBe("No");
+  });
+
+  it("keeps a slash-separated exact natural-language alias intact", () => {
+    const profile = resume({
+      naturalLanguages: [{ name: "Bosnian/Croatian/Serbian" }]
+    });
+    const field: FormFieldDescriptor = {
+      fieldId: "serbo-croatian",
+      tag: "select",
+      controlKind: "native_select",
+      label: "Serbo-Croatian (HBS)",
+      options: ["Yes", "No"],
+      required: true,
+      locatorHint: "#serbo-croatian"
+    };
+
+    expect(languageMatrixAnswer(profile, field)).toBe("Yes");
+  });
+
   it("does not broaden Chinese or Sign into specific languages", () => {
     const profile = resume({
       naturalLanguages: [{ name: "Chinese" }, { name: "Sign" }]
@@ -199,6 +493,16 @@ describe("ATS natural-language matrix", () => {
     );
     expect(languageMatrixAnswer(profile, checkbox("English (ENG)"))).toBe("No");
     expect(languageMatrixAnswer(profile, checkbox("Other"))).toBe("Yes");
+  });
+
+  it("does not shorten a sign-language name into a different exact alias", () => {
+    const profile = resume({
+      naturalLanguages: [{ name: "Native American Sign Language" }]
+    });
+
+    expect(
+      languageMatrixAnswer(profile, checkbox("American Sign Language (ASL)"))
+    ).toBe("No");
   });
 
   it("selects the neutral disclosure option when the parsed resume lists no languages", () => {

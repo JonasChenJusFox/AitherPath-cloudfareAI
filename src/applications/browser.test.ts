@@ -5,6 +5,7 @@ import {
   classifyAction,
   controlledListboxSelector,
   countRepeatableItems,
+  currentRunAnswerForDescriptor,
   detectAts,
   detectSubmissionOutcome,
   descriptorControlKind,
@@ -13,11 +14,13 @@ import {
   isCustomScreeningField,
   nativeSelectOptionArgument,
   nextRepeatableAction,
+  normalizeResolvedNativeRadioGroups,
   planCustomOptionInteraction,
   profileValueForDescriptor,
   repeatIndexesInDomOrder,
   repeatableSectionsFromFields,
   resolveApplicationField,
+  resolvedFieldsInFillOrder,
   sameApplicationAction,
   scopeRepeatableAction,
   selectApplicationPageUrl,
@@ -25,7 +28,8 @@ import {
   shouldFillResolvedField,
   stableFieldId,
   structuralFingerprintFields,
-  waitingFieldFor
+  waitingFieldFor,
+  waitingFieldsForResolvedFields
 } from "./browser";
 import { detectHumanChallenge } from "./challenge";
 import type {
@@ -436,6 +440,300 @@ describe("application browser safety", () => {
     expect(
       expectedCheckStateForField("checkbox", { label: "I agree" }, "Yes")
     ).toMatchObject({ checked: true, reason: "boolean-value" });
+  });
+
+  it("presents one HITL question for a native Lever radio group", () => {
+    const questionText =
+      "Are you legally authorized to work in the country for which you are applying?";
+    const descriptors = ["Yes", "No"].map(
+      (option, index) =>
+        ({
+          fieldId: `authorization-${option.toLowerCase()}`,
+          tag: "input",
+          type: "radio",
+          controlKind: "radio",
+          name: "cards[authorization][field0]",
+          label: option,
+          questionText,
+          currentValue: option,
+          required: true,
+          locatorHint: 'input[name="cards[authorization][field0]"]',
+          locatorIndex: index
+        }) satisfies FormFieldDescriptor
+    );
+    const fields = descriptors.map((descriptor) =>
+      resolveApplicationField(
+        descriptor,
+        {
+          fieldId: descriptor.fieldId,
+          canonicalKey: "work.authorization",
+          confidence: 0.94,
+          requiresUser: true,
+          sensitive: true,
+          valueSource: "profile",
+          evidence: ["work authorization question"]
+        },
+        undefined,
+        undefined
+      )
+    );
+
+    expect(waitingFieldsForResolvedFields(fields)).toEqual([
+      expect.objectContaining({
+        fieldId: expect.stringMatching(/^radio-group-/),
+        label: questionText,
+        question: questionText,
+        inputType: "radio",
+        options: ["Yes", "No"],
+        canonicalKey: "work.authorization",
+        answerScope: "radio_group",
+        sensitive: true,
+        required: true
+      })
+    ]);
+  });
+
+  it("does not apply a legacy global profile scalar to a prompt-bound radio group", () => {
+    const profile = {
+      ...repeatableProfile,
+      work: { authorization: "No" }
+    } satisfies ApplicantProfile;
+    const radio = {
+      fieldId: "authorization-yes",
+      tag: "input",
+      type: "radio",
+      controlKind: "radio",
+      name: "cards[authorization][field0]",
+      label: "Yes",
+      sectionHeading: "United States",
+      questionText: "Are you authorized to work?",
+      currentValue: "Yes",
+      required: true,
+      locatorHint: 'input[name="cards[authorization][field0]"]'
+    } satisfies FormFieldDescriptor;
+
+    expect(
+      profileValueForDescriptor(profile, "work.authorization", radio)
+    ).toBeUndefined();
+    expect(
+      profileValueForDescriptor(profile, "work.authorization", {
+        ...radio,
+        tag: "select",
+        type: undefined,
+        controlKind: "native_select"
+      })
+    ).toBe("No");
+  });
+
+  it("propagates one current-run radio answer and selects only its option", () => {
+    const questionText = "Are you legally authorized to work?";
+    const descriptors = ["Yes", "No"].map(
+      (option, index) =>
+        ({
+          fieldId: `authorization-${option.toLowerCase()}`,
+          tag: "input",
+          type: "radio",
+          controlKind: "radio",
+          name: "cards[authorization][field0]",
+          label: option,
+          questionText,
+          currentValue: option,
+          required: true,
+          locatorHint: 'input[name="cards[authorization][field0]"]',
+          locatorIndex: index
+        }) satisfies FormFieldDescriptor
+    );
+    const unanswered = descriptors.map((descriptor) =>
+      resolveApplicationField(
+        descriptor,
+        {
+          fieldId: descriptor.fieldId,
+          canonicalKey: "work.authorization",
+          confidence: 0.94,
+          requiresUser: true,
+          sensitive: true,
+          valueSource: "profile",
+          evidence: ["work authorization question"]
+        },
+        undefined,
+        undefined
+      )
+    );
+    const groupFieldId = waitingFieldsForResolvedFields(unanswered)[0].fieldId;
+    const answers = { [groupFieldId]: "No" };
+    const fields = normalizeResolvedNativeRadioGroups(
+      descriptors.map((descriptor) =>
+        resolveApplicationField(
+          descriptor,
+          {
+            fieldId: descriptor.fieldId,
+            canonicalKey: "work.authorization",
+            confidence: 0.94,
+            requiresUser: true,
+            sensitive: true,
+            valueSource: "profile",
+            evidence: ["work authorization question"]
+          },
+          currentRunAnswerForDescriptor(descriptor, answers),
+          undefined
+        )
+      )
+    );
+
+    expect(fields.map((field) => field.value)).toEqual(["No", "No"]);
+    expect(fields.every(shouldFillResolvedField)).toBe(true);
+    expect(waitingFieldsForResolvedFields(fields)).toEqual([]);
+    expect(
+      fields.map(
+        (field) =>
+          expectedCheckStateForField("radio", field.descriptor, field.value!)
+            .checked
+      )
+    ).toEqual([false, true]);
+    expect(
+      resolvedFieldsInFillOrder(fields).map((field) => field.descriptor.fieldId)
+    ).toEqual(["authorization-no", "authorization-yes"]);
+  });
+
+  it("does not reuse a grouped radio answer after its shared prompt changes", () => {
+    const descriptor = {
+      fieldId: "stable-option-id",
+      tag: "input",
+      type: "radio",
+      controlKind: "radio",
+      name: "cards[legal][field0]",
+      label: "Yes",
+      currentValue: "Yes",
+      required: true,
+      locatorHint: 'input[name="cards[legal][field0]"]'
+    } satisfies FormFieldDescriptor;
+    const oldQuestion = {
+      ...descriptor,
+      questionText: "Are you authorized to work?"
+    };
+    const newQuestion = {
+      ...descriptor,
+      questionText: "Will you require sponsorship?"
+    };
+    const oldField = resolveApplicationField(
+      oldQuestion,
+      {
+        fieldId: descriptor.fieldId,
+        canonicalKey: null,
+        confidence: 0,
+        requiresUser: true,
+        sensitive: true,
+        valueSource: "missing",
+        evidence: []
+      },
+      undefined,
+      undefined
+    );
+    const oldGroupId = waitingFieldsForResolvedFields([oldField])[0].fieldId;
+
+    expect(
+      currentRunAnswerForDescriptor(newQuestion, { [oldGroupId]: "Yes" })
+    ).toBeUndefined();
+  });
+
+  it("drops an inconsistent radio-group canonical key and rejects fuzzy option text", () => {
+    const questionText = "Please select one legal answer.";
+    const descriptors = ["Yes", "Yes, I consent"].map(
+      (option, index) =>
+        ({
+          fieldId: `legal-${index}`,
+          tag: "input",
+          type: "radio",
+          controlKind: "radio",
+          name: "cards[legal][field0]",
+          label: option,
+          questionText,
+          currentValue: option,
+          required: true,
+          locatorHint: 'input[name="cards[legal][field0]"]',
+          locatorIndex: index
+        }) satisfies FormFieldDescriptor
+    );
+    const missing = descriptors.map((descriptor, index) =>
+      resolveApplicationField(
+        descriptor,
+        {
+          fieldId: descriptor.fieldId,
+          canonicalKey:
+            index === 0 ? "work.authorization" : "work.requiresSponsorship",
+          confidence: 0,
+          requiresUser: true,
+          sensitive: index === 0,
+          valueSource: "missing",
+          evidence: []
+        },
+        undefined,
+        undefined
+      )
+    );
+    const waiting = waitingFieldsForResolvedFields(missing);
+    expect(waiting).toHaveLength(1);
+    expect(waiting[0]).toMatchObject({ canonicalKey: null, sensitive: true });
+
+    const answers = { [waiting[0].fieldId]: "consent" };
+    const fuzzy = normalizeResolvedNativeRadioGroups(
+      missing.map((field) =>
+        resolveApplicationField(
+          field.descriptor,
+          field.mapping,
+          currentRunAnswerForDescriptor(field.descriptor, answers),
+          undefined
+        )
+      )
+    );
+    expect(fuzzy.every((field) => field.value === undefined)).toBe(true);
+    expect(waitingFieldsForResolvedFields(fuzzy)).toHaveLength(1);
+  });
+
+  it("rejects a native radio answer that matches duplicate normalized labels or values", () => {
+    const questionText = "Select one legally binding answer.";
+    const descriptors = [
+      { label: "Yes", currentValue: "accepted" },
+      { label: "YES!", currentValue: "accepted" },
+      { label: "No", currentValue: "declined" }
+    ].map(
+      (option, index) =>
+        ({
+          fieldId: `legal-duplicate-${index}`,
+          tag: "input",
+          type: "radio",
+          controlKind: "radio",
+          name: "cards[legal][duplicate]",
+          label: option.label,
+          questionText,
+          currentValue: option.currentValue,
+          required: true,
+          locatorHint: 'input[name="cards[legal][duplicate]"]',
+          locatorIndex: index
+        }) satisfies FormFieldDescriptor
+    );
+    const resolved = descriptors.map((descriptor) =>
+      resolveApplicationField(
+        descriptor,
+        {
+          fieldId: descriptor.fieldId,
+          canonicalKey: "work.authorization",
+          confidence: 1,
+          requiresUser: false,
+          sensitive: true,
+          valueSource: "saved_answer",
+          evidence: []
+        },
+        "accepted",
+        undefined
+      )
+    );
+
+    const normalized = normalizeResolvedNativeRadioGroups(resolved);
+
+    expect(normalized.every((field) => field.value === undefined)).toBe(true);
+    expect(normalized.every((field) => field.mapping.requiresUser)).toBe(true);
+    expect(waitingFieldsForResolvedFields(normalized)).toHaveLength(1);
   });
 
   it("plans exactly one verified Add action for a repeatable resume section", () => {

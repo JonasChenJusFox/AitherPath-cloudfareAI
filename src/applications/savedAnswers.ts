@@ -32,6 +32,13 @@ const QUESTION_STOP_WORDS = new Set([
 ]);
 
 export function applicationQuestionText(field: FormFieldDescriptor) {
+  if (isPromptBoundNativeRadio(field)) {
+    return [field.sectionHeading, field.questionText]
+      .filter(Boolean)
+      .join(" ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
   return [
     field.sectionHeading,
     field.questionText,
@@ -44,6 +51,15 @@ export function applicationQuestionText(field: FormFieldDescriptor) {
     .join(" ")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+/** Native radio options with a shared prompt must be stored as one question. */
+export function isPromptBoundNativeRadio(field: Partial<FormFieldDescriptor>) {
+  return (
+    field.tag === "input" &&
+    field.type?.toLowerCase() === "radio" &&
+    Boolean(field.questionText?.trim())
+  );
 }
 
 export function normalizeApplicationQuestion(value: string) {
@@ -69,17 +85,24 @@ async function stableAnswerHash(value: string) {
 
 export async function applicationAnswerMemoryKey(
   canonicalKey: CanonicalProfileKey | null,
-  question: string
+  question: string,
+  answerScope?: SavedApplicationAnswer["answerScope"]
 ) {
   const normalizedQuestion = normalizeApplicationQuestion(question);
-  if (!canonicalKey && !normalizedQuestion) {
+  if (
+    (answerScope === "radio_group" && !normalizedQuestion) ||
+    (!canonicalKey && !normalizedQuestion)
+  ) {
     throw new TypeError(
       "A reusable open answer needs a meaningful application question."
     );
   }
-  const identity = canonicalKey
-    ? `canonical:${canonicalKey}`
-    : `question:${normalizedQuestion}`;
+  const identity =
+    answerScope === "radio_group"
+      ? `radio-group:canonical:${canonicalKey || "none"}:question:${normalizedQuestion}`
+      : canonicalKey
+        ? `canonical:${canonicalKey}`
+        : `question:${normalizedQuestion}`;
   return `${APPLICATION_ANSWER_MEMORY_PREFIX}${await stableAnswerHash(identity)}`;
 }
 
@@ -102,6 +125,9 @@ export function savedAnswerFromWaitingField(
   return {
     answerId: crypto.randomUUID(),
     canonicalKey: field.canonicalKey ?? null,
+    ...(field.answerScope === "radio_group"
+      ? { answerScope: "radio_group" as const }
+      : {}),
     question,
     normalizedQuestion,
     value: trimmedValue,
@@ -127,7 +153,8 @@ export async function serializeSavedAnswerMemory(
   return {
     key: await applicationAnswerMemoryKey(
       answer.canonicalKey,
-      answer.normalizedQuestion || answer.question
+      answer.normalizedQuestion || answer.question,
+      answer.answerScope
     ),
     value,
     createdAt: answer.createdAt,
@@ -174,11 +201,18 @@ export function parseSavedAnswerMemory(
     const updatedAt =
       typeof raw.updatedAt === "number" ? raw.updatedAt : memory.updatedAt;
     const normalizedQuestion = normalizeApplicationQuestion(raw.question);
+    if (raw.answerScope !== undefined && raw.answerScope !== "radio_group") {
+      return null;
+    }
+    if (raw.answerScope === "radio_group" && !normalizedQuestion) return null;
     if (!canonicalKey && !normalizedQuestion) return null;
     const effectiveSimilarity = similarity ?? memory.similarity;
     return {
       answerId: raw.answerId,
       canonicalKey,
+      ...(raw.answerScope === "radio_group"
+        ? { answerScope: "radio_group" as const }
+        : {}),
       question: raw.question.trim(),
       // Recompute normalization instead of trusting serialized derived data.
       normalizedQuestion,
@@ -215,10 +249,17 @@ export function selectSavedAnswer(
   field: FormFieldDescriptor,
   canonicalKey: CanonicalProfileKey | null,
   candidates: SavedAnswerCandidate[],
-  minimumSemanticSimilarity = 0.88
+  minimumSemanticSimilarity = 0.88,
+  fieldSensitive = false
 ) {
   const question = normalizeApplicationQuestion(applicationQuestionText(field));
-  const sensitive = isSensitiveKey(canonicalKey);
+  const promptBoundRadio = isPromptBoundNativeRadio(field);
+  const sensitive = isSensitiveKey(canonicalKey) || fieldSensitive;
+  // A prompt such as "the country for which you are applying" can be
+  // identical on jobs in different jurisdictions. It is safe for the current
+  // workflow to reuse its in-memory group answer, but no prompt match alone
+  // can prove that a persisted sensitive choice applies to another run.
+  if (promptBoundRadio && sensitive) return undefined;
   const exactQuestionOnly =
     !canonicalKey &&
     (field.tag === "select" ||
@@ -236,6 +277,12 @@ export function selectSavedAnswer(
       candidate.userConfirmed === true &&
       candidate.reusable === true &&
       Boolean(candidate.value.trim()) &&
+      (promptBoundRadio
+        ? candidate.answerScope === "radio_group" &&
+          !candidate.sensitive &&
+          candidate.canonicalKey === canonicalKey &&
+          candidate.normalizedQuestion === question
+        : candidate.answerScope !== "radio_group") &&
       // A candidate stored as sensitive must never fall back to fuzzy RAG
       // matching when the current field has no exact semantic identity.
       (!candidate.sensitive || candidate.canonicalKey === canonicalKey) &&
@@ -255,17 +302,34 @@ export function selectSavedAnswer(
       return { candidate, score, exactCanonical, exactQuestion };
     })
     .filter(({ exactCanonical, exactQuestion, score }) =>
-      exactQuestionOnly
+      promptBoundRadio
         ? exactQuestion
-        : sensitive
-          ? exactCanonical
-          : exactCanonical ||
-            exactQuestion ||
-            score >= minimumSemanticSimilarity
+        : exactQuestionOnly
+          ? exactQuestion
+          : sensitive
+            ? exactCanonical
+            : exactCanonical ||
+              exactQuestion ||
+              score >= minimumSemanticSimilarity
     )
     .sort(
       (left, right) =>
         right.score - left.score ||
         right.candidate.updatedAt - left.candidate.updatedAt
     )[0]?.candidate;
+}
+
+/** Prompt-bound radio choices must never overwrite a global profile scalar. */
+export function canPersistAsGlobalProfileValue(field: ApplicationWaitingField) {
+  return field.answerScope !== "radio_group";
+}
+
+/** Sensitive grouped-radio choices are scoped to the current workflow only. */
+export function canPersistAsReusableApplicationAnswer(
+  field: ApplicationWaitingField
+) {
+  return !(
+    field.answerScope === "radio_group" &&
+    (Boolean(field.sensitive) || isSensitiveKey(field.canonicalKey ?? null))
+  );
 }
