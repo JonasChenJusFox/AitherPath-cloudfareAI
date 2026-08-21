@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  OFFER_DEADLINE_PRESENCE_ANSWER_ID,
   assertExpectedBrowserAction,
   canShadowClick,
   classifyAction,
@@ -27,6 +28,7 @@ import {
   scopeRepeatableAction,
   selectApplicationPageUrl,
   setNativeCheckedWithFallback,
+  shouldApplyResolvedField,
   shouldFillResolvedField,
   stableFieldId,
   structuralFingerprintFields,
@@ -684,11 +686,27 @@ describe("application browser safety", () => {
       confirmationQuestion
     ]);
     const offerFieldId = initialWaiting[0].fieldId;
+    expect(offerFieldId).toBe(OFFER_DEADLINE_PRESENCE_ANSWER_ID);
 
     const answeredNo = resolveWith({ [offerFieldId]: "No" });
     expect(
       waitingFieldsForResolvedFields(answeredNo).map((field) => field.label)
     ).toEqual([confirmationQuestion]);
+    expect(
+      answeredNo
+        .filter(shouldApplyResolvedField)
+        .map((field) => field.descriptor.fieldId)
+    ).toEqual(["offer-no"]);
+    expect(
+      currentRunAnswerForDescriptor(
+        {
+          ...descriptors[0],
+          name: "cards[rerendered-offer][field0]",
+          questionText: `${offerQuestion} *`
+        },
+        { [OFFER_DEADLINE_PRESENCE_ANSWER_ID]: "No" }
+      )
+    ).toBe("No");
 
     const answeredYes = resolveWith({ [offerFieldId]: "Yes" });
     const yesWaiting = waitingFieldsForResolvedFields(answeredYes);

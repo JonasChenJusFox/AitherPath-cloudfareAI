@@ -1,10 +1,12 @@
 import { AgentWorkflow } from "agents/workflows";
 import type { AgentWorkflowEvent, AgentWorkflowStep } from "agents/workflows";
 import type { ChatAgent } from "../server";
+import { OFFER_DEADLINE_PRESENCE_ANSWER_ID } from "../applications/browser";
 import {
   MAX_APPLICATION_PAGES,
   type ApplicationPageResult,
   type ApplicationStatus,
+  type ApplicationWaitingField,
   type FormFillWorkflowParams,
   type GeneratedApplicationAnswerState
 } from "../applications/types";
@@ -83,6 +85,32 @@ const MAX_FINAL_APPROVAL_ANSWER_LENGTH = 1200;
 // Browser Run is launched with a ten-minute keep-alive. Human input must
 // arrive before that reusable context can be collected.
 export const INTERRUPT_TIMEOUT = "8 minutes";
+
+/** Preserve a deadline Yes/No answer across ATS DOM/name changes in this run. */
+export function currentRunApplicationAnswerAliases(
+  waitingFields: Array<
+    Pick<
+      ApplicationWaitingField,
+      "fieldId" | "label" | "question" | "answerScope"
+    >
+  >,
+  suppliedAnswers: Record<string, string>
+) {
+  const aliases: Record<string, string> = {};
+  for (const field of waitingFields) {
+    if (
+      field.answerScope !== "conditional_group" ||
+      !/\boffer\s+deadlines?\b/i.test(`${field.question || ""} ${field.label}`)
+    ) {
+      continue;
+    }
+    const answer = suppliedAnswers[field.fieldId]?.trim();
+    if (/^(?:yes|no)$/i.test(answer || "")) {
+      aliases[OFFER_DEADLINE_PRESENCE_ANSWER_ID] = answer;
+    }
+  }
+  return aliases;
+}
 
 export type GeneratedAnswerPreview = {
   question: string;
@@ -974,7 +1002,15 @@ export class FormFillWorkflow extends AgentWorkflow<
               "The application resumed without a verified answer. It remained unsubmitted."
             );
           }
-          answers = { ...answers, ...answer.payload.answers };
+          const suppliedAnswers = answer.payload.answers || {};
+          answers = {
+            ...answers,
+            ...suppliedAnswers,
+            ...currentRunApplicationAnswerAliases(
+              waitingFields,
+              suppliedAnswers
+            )
+          };
           const nonReusableFieldIds = new Set(
             answer.payload.nonReusableFieldIds || []
           );

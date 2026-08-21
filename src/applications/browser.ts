@@ -54,6 +54,8 @@ type Browser = Awaited<
 type Page = Awaited<ReturnType<Browser["newPage"]>>;
 
 export const MAX_APPLICATION_RESULT_OPTIONS = 100;
+export const OFFER_DEADLINE_PRESENCE_ANSWER_ID =
+  "conditional-offer-deadline-presence";
 
 export type BrowserStepInput = {
   url: string;
@@ -759,6 +761,13 @@ function nativeRadioGroupAnswerId(field: FormFieldDescriptor) {
   return groupKey ? `radio-group-${hashString(groupKey)}` : undefined;
 }
 
+function isOfferDeadlineController(field: FormFieldDescriptor) {
+  return (
+    field.type?.toLowerCase() === "radio" &&
+    /\boffer\s+deadlines?\b/i.test(applicationQuestionText(field))
+  );
+}
+
 export function requiresCurrentRunConditionalAnswer(
   field: Partial<FormFieldDescriptor>
 ) {
@@ -820,6 +829,10 @@ export function currentRunAnswerForDescriptor(
   descriptor: FormFieldDescriptor,
   answers: Record<string, string>
 ) {
+  const stableDeadlineAnswer = isOfferDeadlineController(descriptor)
+    ? answers[OFFER_DEADLINE_PRESENCE_ANSWER_ID]?.trim()
+    : undefined;
+  if (stableDeadlineAnswer) return stableDeadlineAnswer;
   const groupAnswerId = nativeRadioGroupAnswerId(descriptor);
   const checkboxAnswerId = conditionalDateCheckboxAnswerId(descriptor);
   if (!groupAnswerId && !checkboxAnswerId) return answers[descriptor.fieldId];
@@ -997,6 +1010,20 @@ export function shouldFillResolvedField(
   );
 }
 
+/** A radio group is mutated by checking its selected member only. */
+export function shouldApplyResolvedField(
+  field: ResolvedField
+): field is ResolvedField & { value: string } {
+  if (!shouldFillResolvedField(field)) return false;
+  const kind =
+    field.descriptor.controlKind || descriptorControlKind(field.descriptor);
+  return (
+    kind !== "radio" ||
+    expectedCheckStateForField("radio", field.descriptor, field.value)
+      .checked === true
+  );
+}
+
 export function waitingFieldFor(
   field: ResolvedField,
   fillFailed = false
@@ -1146,6 +1173,7 @@ export function waitingFieldsForResolvedFields(
     const representative = waitingGroup[0];
     const question = clean(group[0]?.descriptor.questionText);
     const questionIdentity = applicationQuestionText(group[0].descriptor);
+    const isOfferDeadline = isOfferDeadlineController(group[0].descriptor);
     const canonicalKeys = new Set(
       group.map((candidate) => candidate.mapping.canonicalKey ?? null)
     );
@@ -1154,13 +1182,13 @@ export function waitingFieldsForResolvedFields(
     waitingFields.push({
       ...representative,
       fieldId:
-        nativeRadioGroupAnswerId(group[0].descriptor) || representative.fieldId,
+        (isOfferDeadline ? OFFER_DEADLINE_PRESENCE_ANSWER_ID : undefined) ||
+        nativeRadioGroupAnswerId(group[0].descriptor) ||
+        representative.fieldId,
       label: question || representative.label,
       ...(questionIdentity ? { question: questionIdentity } : {}),
       canonicalKey,
-      answerScope: /\boffer\s+deadlines?\b/i.test(questionIdentity)
-        ? "conditional_group"
-        : "radio_group",
+      answerScope: isOfferDeadline ? "conditional_group" : "radio_group",
       inputType: "radio",
       options: nativeRadioGroupOptions(group),
       required: group.some((candidate) => candidate.descriptor.required),
@@ -2354,7 +2382,7 @@ export async function processApplicationPage(
     const operations: ApplicationOperation[] = [];
     const fillFailures = new Set<string>();
     for (const field of resolvedFieldsInFillOrder(fields)) {
-      if (!shouldFillResolvedField(field)) continue;
+      if (!shouldApplyResolvedField(field)) continue;
       const startedAt = Date.now();
       try {
         operations.push(
@@ -2381,6 +2409,20 @@ export async function processApplicationPage(
           }`
         );
       }
+    }
+
+    const confirmedRequiredFillFailures = fields.filter(
+      (field) =>
+        field.descriptor.required &&
+        fillFailures.has(field.descriptor.fieldId) &&
+        hasExplicitVerifiedValue(field)
+    );
+    if (confirmedRequiredFillFailures.length > 0) {
+      throw new ApiError(
+        "APPLICATION_ERROR",
+        "A user-confirmed required answer could not be applied to the live form. Retry will re-scan the control without asking for the same answer again.",
+        409
+      );
     }
 
     let currentFingerprint = await fingerprint(page, descriptors);

@@ -15,6 +15,7 @@ import {
   approvalContext,
   browserActionMayHaveActed,
   classifyBrowserRetryError,
+  currentRunApplicationAnswerAliases,
   finalApprovalGeneratedAnswerPreviews,
   hasConfirmedSubmission,
   isSamePageStructuralAction,
@@ -28,6 +29,24 @@ import {
 describe("form-fill workflow interrupt budget", () => {
   it("keeps human pauses inside the Browser Run keep-alive window", () => {
     expect(INTERRUPT_TIMEOUT).toBe("8 minutes");
+  });
+});
+
+describe("form-fill current-run answer aliases", () => {
+  it("keeps a No deadline answer after an ATS rerenders the radio controls", () => {
+    expect(
+      currentRunApplicationAnswerAliases(
+        [
+          {
+            fieldId: "legacy-dynamic-radio-group-id",
+            label: "Do you have any upcoming offer deadlines?",
+            question: "Do you have any upcoming offer deadlines?",
+            answerScope: "conditional_group"
+          }
+        ],
+        { "legacy-dynamic-radio-group-id": "No" }
+      )
+    ).toEqual({ "conditional-offer-deadline-presence": "No" });
   });
 });
 
@@ -396,9 +415,8 @@ describe("form-fill generated-answer durability regression", () => {
     expect(answerSection).toContain("answer.payload.nonReusableFieldIds");
     expect(answerSection).toContain("const reusableAnswers");
     expect(answerSection).toContain("!nonReusableFieldIds.has(fieldId)");
-    expect(answerSection).toContain(
-      "answers = { ...answers, ...answer.payload.answers }"
-    );
+    expect(answerSection).toContain("...suppliedAnswers");
+    expect(answerSection).toContain("currentRunApplicationAnswerAliases(");
     expect(answerSection).toContain("reusableAnswers,");
   });
 
