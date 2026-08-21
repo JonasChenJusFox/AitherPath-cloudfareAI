@@ -321,13 +321,14 @@ export function selectSavedAnswer(
 
 /** Prompt-bound radio choices must never overwrite a global profile scalar. */
 export function canPersistAsGlobalProfileValue(field: ApplicationWaitingField) {
-  return field.answerScope !== "radio_group";
+  return field.answerScope === undefined;
 }
 
 /** Sensitive grouped-radio choices are scoped to the current workflow only. */
 export function canPersistAsReusableApplicationAnswer(
   field: ApplicationWaitingField
 ) {
+  if (field.answerScope === "conditional_group") return false;
   return !(
     field.answerScope === "radio_group" &&
     (Boolean(field.sensitive) || isSensitiveKey(field.canonicalKey ?? null))

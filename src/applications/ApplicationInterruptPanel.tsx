@@ -22,6 +22,7 @@ type WaitingField = {
     | "text"
     | "textarea"
     | "select"
+    | "multiselect"
     | "checkbox"
     | "radio"
     | "verification";
@@ -202,6 +203,28 @@ export function answerStateWithField(
   value: string
 ) {
   return { ...current, [fieldId]: value };
+}
+
+export function selectedMultiAnswer(value: string | undefined) {
+  if (!value) return [];
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return Array.isArray(parsed)
+      ? parsed.filter((item): item is string => typeof item === "string")
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+export function toggleMultiAnswer(
+  value: string | undefined,
+  option: string,
+  checked: boolean
+) {
+  const selected = selectedMultiAnswer(value).filter((item) => item !== option);
+  if (checked) selected.push(option);
+  return selected.length > 0 ? JSON.stringify(selected) : "";
 }
 
 export function nonReusableFieldIdsForAnswers(input: {
@@ -657,6 +680,18 @@ export function ApplicationInterruptPanel({ enabled }: { enabled: boolean }) {
                   className="application-answer-form"
                   onSubmit={(event) => {
                     event.preventDefault();
+                    const incompleteMulti = fields.find(
+                      (field) =>
+                        field.required &&
+                        field.inputType === "multiselect" &&
+                        selectedMultiAnswer(answers[field.fieldId]).length === 0
+                    );
+                    if (incompleteMulti) {
+                      setError(
+                        `Choose at least one option for ${incompleteMulti.label}.`
+                      );
+                      return;
+                    }
                     void postAction("answers", {
                       answers,
                       nonReusableFieldIds: nonReusableFieldIdsForAnswers({
@@ -696,9 +731,33 @@ export function ApplicationInterruptPanel({ enabled }: { enabled: boolean }) {
                           )}
                         </div>
                         {field.reason && <small>{field.reason}</small>}
-                        {field.inputType === "select" ||
-                        field.inputType === "radio" ||
-                        field.inputType === "checkbox" ? (
+                        {field.inputType === "multiselect" ? (
+                          <fieldset className="application-answer-options">
+                            {(field.options || []).map((option) => (
+                              <label key={option}>
+                                <input
+                                  type="checkbox"
+                                  checked={selectedMultiAnswer(
+                                    answers[field.fieldId]
+                                  ).includes(option)}
+                                  onChange={(event) =>
+                                    updateAnswer(
+                                      field.fieldId,
+                                      toggleMultiAnswer(
+                                        answers[field.fieldId],
+                                        option,
+                                        event.target.checked
+                                      )
+                                    )
+                                  }
+                                />
+                                {option}
+                              </label>
+                            ))}
+                          </fieldset>
+                        ) : field.inputType === "select" ||
+                          field.inputType === "radio" ||
+                          field.inputType === "checkbox" ? (
                           <select
                             id={inputId}
                             value={answers[field.fieldId] || ""}

@@ -394,6 +394,25 @@ body,
   line-height: 1.45;
 }
 
+.application-answer-options {
+  display: grid;
+  gap: 7px;
+  max-height: 220px;
+  margin: 0;
+  overflow-y: auto;
+  border: 1px solid rgb(148 163 184 / 55%);
+  border-radius: 10px;
+  padding: 10px;
+  background: rgb(248 250 252 / 72%);
+}
+
+.application-answer-options label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 550;
+}
+
 .application-ai-auto-action {
   min-height: 28px;
   flex: 0 0 auto;

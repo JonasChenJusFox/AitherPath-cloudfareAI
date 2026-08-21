@@ -4,6 +4,8 @@ import { describe, expect, it } from "vitest";
 import {
   aiAutoRequestBody,
   answerStateWithField,
+  selectedMultiAnswer,
+  toggleMultiAnswer,
   canApplyAiAutoAnswer,
   canUseAiAuto,
   GeneratedAnswerPreviewList,
@@ -41,6 +43,20 @@ describe("application retry guidance", () => {
 });
 
 describe("application question presentation", () => {
+  it("stores a checkbox group as a JSON multi-answer", () => {
+    const first = toggleMultiAnswer(undefined, "August 1 - August 15", true);
+    const second = toggleMultiAnswer(first, "August 16 - August 31", true);
+    expect(selectedMultiAnswer(second)).toEqual([
+      "August 1 - August 15",
+      "August 16 - August 31"
+    ]);
+    expect(
+      selectedMultiAnswer(
+        toggleMultiAnswer(second, "August 1 - August 15", false)
+      )
+    ).toEqual(["August 16 - August 31"]);
+  });
+
   it("recovers a Lever question for an existing raw cards interrupt", () => {
     const fields = latestWaitingFields({
       run: { runId: "run-1", status: "waiting_for_answer" },

@@ -15,6 +15,7 @@ import {
   nativeSelectOptionArgument,
   nextRepeatableAction,
   normalizeResolvedNativeRadioGroups,
+  normalizeResolvedConditionalCheckboxGroups,
   planCustomOptionInteraction,
   profileValueForDescriptor,
   repeatIndexesInDomOrder,
@@ -593,6 +594,119 @@ describe("application browser safety", () => {
     expect(
       resolvedFieldsInFillOrder(fields).map((field) => field.descriptor.fieldId)
     ).toEqual(["authorization-no", "authorization-yes"]);
+  });
+
+  it("asks offer dates only after Yes and keeps a separate confirmation checkbox", () => {
+    const offerQuestion =
+      "Do you have any, or anticipate any upcoming offer deadlines?";
+    const dateQuestion = "If so, what are the dates?";
+    const confirmationQuestion =
+      "The FDSE and SWE roles have different applications. Please confirm that your answer above matches the role you are applying for.";
+    const descriptors: FormFieldDescriptor[] = [
+      ...["Yes", "No"].map((option, index) => ({
+        fieldId: `offer-${option.toLowerCase()}`,
+        tag: "input" as const,
+        type: "radio",
+        controlKind: "radio" as const,
+        name: "cards[offer][field0]",
+        label: option,
+        questionText: offerQuestion,
+        currentValue: option,
+        required: true,
+        locatorHint: 'input[name="cards[offer][field0]"]',
+        locatorIndex: index
+      })),
+      ...["August 1 - August 15", "August 16 - August 31"].map(
+        (option, index) => ({
+          fieldId: `offer-date-${index}`,
+          tag: "input" as const,
+          type: "checkbox",
+          controlKind: "checkbox" as const,
+          name: "cards[offer][field1][]",
+          label: option,
+          questionText: dateQuestion,
+          currentValue: option,
+          required: true,
+          locatorHint: 'input[name="cards[offer][field1][]"]',
+          locatorIndex: index
+        })
+      ),
+      {
+        fieldId: "role-confirmation",
+        tag: "input",
+        type: "checkbox",
+        controlKind: "checkbox",
+        name: "cards[role][field0]",
+        label: "Yes",
+        questionText: confirmationQuestion,
+        currentValue: "Yes",
+        // Lever can enforce this in application logic without a native
+        // required attribute, so semantic extraction must still keep it.
+        required: false,
+        locatorHint: 'input[name="cards[role][field0]"]'
+      }
+    ];
+    const mappingFor = (descriptor: FormFieldDescriptor) => ({
+      fieldId: descriptor.fieldId,
+      canonicalKey: null,
+      confidence: 0,
+      requiresUser: true,
+      sensitive: false,
+      valueSource: "missing" as const,
+      evidence: []
+    });
+    const resolveWith = (answers: Record<string, string>) =>
+      normalizeResolvedConditionalCheckboxGroups(
+        normalizeResolvedNativeRadioGroups(
+          descriptors.map((descriptor) =>
+            resolveApplicationField(
+              descriptor,
+              mappingFor(descriptor),
+              currentRunAnswerForDescriptor(descriptor, answers),
+              undefined
+            )
+          )
+        )
+      );
+
+    const initial = resolveWith({});
+    const initialWaiting = waitingFieldsForResolvedFields(initial);
+    expect(initialWaiting.map((field) => field.label)).toEqual([
+      offerQuestion,
+      confirmationQuestion
+    ]);
+    const offerFieldId = initialWaiting[0].fieldId;
+
+    const answeredNo = resolveWith({ [offerFieldId]: "No" });
+    expect(
+      waitingFieldsForResolvedFields(answeredNo).map((field) => field.label)
+    ).toEqual([confirmationQuestion]);
+
+    const answeredYes = resolveWith({ [offerFieldId]: "Yes" });
+    const yesWaiting = waitingFieldsForResolvedFields(answeredYes);
+    expect(yesWaiting.map((field) => field.label)).toEqual([
+      dateQuestion,
+      confirmationQuestion
+    ]);
+    expect(yesWaiting[0]).toMatchObject({
+      fieldId: expect.stringMatching(/^checkbox-group-/),
+      answerScope: "conditional_group",
+      inputType: "multiselect",
+      options: ["August 1 - August 15", "August 16 - August 31"],
+      required: true
+    });
+
+    const completedDates = resolveWith({
+      [offerFieldId]: "Yes",
+      [yesWaiting[0].fieldId]: JSON.stringify(["August 16 - August 31"])
+    });
+    expect(completedDates.slice(2, 4).map((field) => field.value)).toEqual([
+      "No",
+      "August 16 - August 31"
+    ]);
+    expect(
+      waitingFieldsForResolvedFields(completedDates).map((field) => field.label)
+    ).toEqual([confirmationQuestion]);
   });
 
   it("does not reuse a grouped radio answer after its shared prompt changes", () => {

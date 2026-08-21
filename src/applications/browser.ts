@@ -414,9 +414,10 @@ export async function discoverFormFields(page: Page) {
           const applicationQuestion = html.closest(
             ".application-question.custom-question"
           );
-          const applicationQuestionPrompt = applicationQuestion?.querySelector(
-            ".application-label.full-width.multiple-select > .text, .application-label > .text"
-          );
+          const applicationQuestionPrompt =
+            applicationQuestion?.querySelector(
+              ".application-label.full-width.multiple-select > .text, .application-label > .text"
+            ) || applicationQuestion?.querySelector(".application-label");
           const heading = html
             .closest("fieldset, section, form, div")
             ?.querySelector("legend, h1, h2, h3, h4");
@@ -758,6 +759,40 @@ function nativeRadioGroupAnswerId(field: FormFieldDescriptor) {
   return groupKey ? `radio-group-${hashString(groupKey)}` : undefined;
 }
 
+function conditionalDateCheckboxGroupKey(field: FormFieldDescriptor) {
+  if (
+    field.tag !== "input" ||
+    field.type?.toLowerCase() !== "checkbox" ||
+    !/\bif\s+so\b.{0,120}\bdates?\b/i.test(clean(field.questionText))
+  ) {
+    return undefined;
+  }
+  const controlIdentity = clean(field.name) || clean(field.questionText);
+  const questionIdentity = clean(field.questionText)
+    .normalize("NFKC")
+    .toLowerCase();
+  return controlIdentity && questionIdentity
+    ? `${controlIdentity}\n${questionIdentity}`
+    : undefined;
+}
+
+function conditionalDateCheckboxAnswerId(field: FormFieldDescriptor) {
+  const groupKey = conditionalDateCheckboxGroupKey(field);
+  return groupKey ? `checkbox-group-${hashString(groupKey)}` : undefined;
+}
+
+function offerDeadlineAnswer(fields: ResolvedField[]) {
+  const controller = fields.find(
+    (field) =>
+      nativeRadioGroupKey(field.descriptor) &&
+      /\boffer\s+deadlines?\b/i.test(
+        applicationQuestionText(field.descriptor)
+      ) &&
+      field.value?.trim()
+  );
+  return controller?.value?.trim().toLowerCase();
+}
+
 function nativeRadioGroupOptions(fields: ResolvedField[]) {
   return fields
     .map(({ descriptor }) =>
@@ -782,12 +817,13 @@ export function currentRunAnswerForDescriptor(
   answers: Record<string, string>
 ) {
   const groupAnswerId = nativeRadioGroupAnswerId(descriptor);
-  if (!groupAnswerId) return answers[descriptor.fieldId];
+  const checkboxAnswerId = conditionalDateCheckboxAnswerId(descriptor);
+  if (!groupAnswerId && !checkboxAnswerId) return answers[descriptor.fieldId];
 
   // The group ID includes the normalized shared prompt. Do not reuse legacy
   // per-option IDs here: a dynamic ATS can keep the same radio controls while
   // changing the legal question they represent.
-  return answers[groupAnswerId]?.trim() || undefined;
+  return answers[groupAnswerId || checkboxAnswerId!]?.trim() || undefined;
 }
 
 function waitingInputType(
@@ -821,7 +857,7 @@ export function isCustomScreeningField(field: ResolvedField) {
     .filter(Boolean)
     .join(" ");
   if (
-    /(?:why|describe|explain|tell us|additional question|screening|motivation|experience with)/i.test(
+    /(?:why|describe|explain|tell us|additional question|screening|motivation|experience with|\bconfirm\b)/i.test(
       text
     )
   ) {
@@ -989,7 +1025,7 @@ export function waitingFieldFor(
   return {
     fieldId: field.descriptor.fieldId,
     label:
-      field.descriptor.type?.toLowerCase() === "radio" &&
+      /^(?:radio|checkbox)$/i.test(field.descriptor.type || "") &&
       clean(field.descriptor.questionText)
         ? clean(field.descriptor.questionText)
         : fieldLabel(field.descriptor),
@@ -1020,8 +1056,60 @@ export function waitingFieldsForResolvedFields(
 ) {
   const waitingFields: ApplicationWaitingField[] = [];
   const visitedRadioGroups = new Set<string>();
+  const visitedDateCheckboxGroups = new Set<string>();
+  const deadlineAnswer = offerDeadlineAnswer(fields);
 
   for (const field of fields) {
+    const dateCheckboxGroupKey = conditionalDateCheckboxGroupKey(
+      field.descriptor
+    );
+    if (dateCheckboxGroupKey) {
+      if (deadlineAnswer !== "yes") continue;
+      if (visitedDateCheckboxGroups.has(dateCheckboxGroupKey)) continue;
+      visitedDateCheckboxGroups.add(dateCheckboxGroupKey);
+      const group = fields.filter(
+        (candidate) =>
+          conditionalDateCheckboxGroupKey(candidate.descriptor) ===
+          dateCheckboxGroupKey
+      );
+      const selected = group.some(
+        (candidate) =>
+          candidate.value &&
+          expectedCheckStateForField(
+            "checkbox",
+            candidate.descriptor,
+            candidate.value
+          ).checked === true
+      );
+      const failed = group.some((candidate) =>
+        fillFailures.has(candidate.descriptor.fieldId)
+      );
+      if (selected && !failed) continue;
+      const question = clean(group[0]?.descriptor.questionText);
+      waitingFields.push({
+        fieldId:
+          conditionalDateCheckboxAnswerId(group[0].descriptor) ||
+          group[0].descriptor.fieldId,
+        label: question || "Offer deadline dates",
+        question,
+        reason: failed
+          ? "The selected deadline dates could not be applied."
+          : "Select every applicable offer deadline date range.",
+        canonicalKey: null,
+        answerScope: "conditional_group",
+        sensitive: false,
+        inputType: "multiselect",
+        options: group
+          .map((candidate) =>
+            clean(
+              candidate.descriptor.label || candidate.descriptor.currentValue
+            )
+          )
+          .filter(Boolean),
+        required: true
+      });
+      continue;
+    }
     const groupKey = nativeRadioGroupKey(field.descriptor);
     if (!groupKey) {
       const waiting = waitingFieldFor(
@@ -1066,7 +1154,9 @@ export function waitingFieldsForResolvedFields(
       label: question || representative.label,
       ...(questionIdentity ? { question: questionIdentity } : {}),
       canonicalKey,
-      answerScope: "radio_group",
+      answerScope: /\boffer\s+deadlines?\b/i.test(questionIdentity)
+        ? "conditional_group"
+        : "radio_group",
       inputType: "radio",
       options: nativeRadioGroupOptions(group),
       required: group.some((candidate) => candidate.descriptor.required),
@@ -1339,6 +1429,49 @@ export function normalizeResolvedNativeRadioGroups(fields: ResolvedField[]) {
     }
   }
 
+  return normalized;
+}
+
+/** Apply one grouped HITL answer to each conditional deadline checkbox. */
+export function normalizeResolvedConditionalCheckboxGroups(
+  fields: ResolvedField[]
+) {
+  const normalized = fields.map((field) => ({
+    ...field,
+    mapping: { ...field.mapping }
+  }));
+  const indexesByGroup = new Map<string, number[]>();
+  normalized.forEach((field, index) => {
+    const key = conditionalDateCheckboxGroupKey(field.descriptor);
+    if (!key) return;
+    const indexes = indexesByGroup.get(key) || [];
+    indexes.push(index);
+    indexesByGroup.set(key, indexes);
+  });
+  for (const indexes of indexesByGroup.values()) {
+    const group = indexes.map((index) => normalized[index]);
+    const sharedAnswer = group.find(
+      (field) => field.mapping.valueSource === "saved_answer" && field.value
+    )?.value;
+    if (!sharedAnswer) continue;
+    const options = group.map((field) =>
+      clean(field.descriptor.label || field.descriptor.currentValue)
+    );
+    const selected = parseMultiSelectValues(sharedAnswer, options).map(
+      normalizeOptionText
+    );
+    if (selected.length === 0) continue;
+    for (const index of indexes) {
+      const field = normalized[index];
+      const option = clean(
+        field.descriptor.label || field.descriptor.currentValue
+      );
+      normalized[index] = {
+        ...field,
+        value: selected.includes(normalizeOptionText(option)) ? option : "No"
+      };
+    }
+  }
   return normalized;
 }
 
@@ -2182,7 +2315,9 @@ export async function processApplicationPage(
         )
       );
     });
-    const fields = normalizeResolvedNativeRadioGroups(unresolvedRadioFields);
+    const fields = normalizeResolvedConditionalCheckboxGroups(
+      normalizeResolvedNativeRadioGroups(unresolvedRadioFields)
+    );
 
     // Bind state-changing clicks to the page as it was observed before this
     // invocation mutates any field values. Otherwise an approved page would

@@ -267,8 +267,8 @@ export type ApplicationWaitingField = {
   fieldId: string;
   label: string;
   reason: string;
-  /** Prevents a grouped radio choice from becoming a global profile scalar. */
-  answerScope?: "radio_group";
+  /** Prevents run-specific grouped choices from becoming profile facts. */
+  answerScope?: "radio_group" | "conditional_group";
   /** Internal semantic identity used to save/retrieve a confirmed answer. */
   canonicalKey?: CanonicalProfileKey | null;
   /** Sensitive answers require exact-key reuse; fuzzy RAG reuse is forbidden. */
