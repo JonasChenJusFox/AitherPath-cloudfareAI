@@ -140,12 +140,21 @@ describe("per-question AI Auto", () => {
     );
   });
 
-  it("shows only for server-approved, non-sensitive text controls", () => {
+  it("shows only for server-approved, non-sensitive draftable controls", () => {
     expect(
       canUseAiAuto({
         fieldId: "why-role",
         label: "Why this role?",
         inputType: "textarea",
+        aiAutoEligible: true,
+        sensitive: false
+      })
+    ).toBe(true);
+    expect(
+      canUseAiAuto({
+        fieldId: "products",
+        label: "Preferred products",
+        inputType: "multiselect",
         aiAutoEligible: true,
         sensitive: false
       })

@@ -7,6 +7,7 @@ import {
   classifyAssistedOpenApplicationQuestion,
   classifyOpenApplicationQuestion,
   generateOpenApplicationAnswers,
+  generatedChoiceAnswerRequest,
   generatedOpenAnswerDelta,
   generatedOpenAnswerRequest,
   generatedOpenAnswerValue,
@@ -339,6 +340,72 @@ describe("open application answer generator", () => {
         field({ questionText: "Are you willing to relocate?" })
       )
     ).toMatchObject({ eligible: false, reason: "subjective_or_commitment" });
+  });
+
+  it("allows a bounded professional preference checkbox group", () => {
+    const question =
+      "What are your preferred Palantir products? Please pick 1-2.";
+    expect(
+      classifyOpenApplicationQuestion(
+        field({
+          questionText: question,
+          controlKind: "multiselect",
+          inputType: "multiselect",
+          options: ["Foundry", "Gotham", "Apollo"]
+        })
+      )
+    ).toMatchObject({ eligible: true, reason: "eligible_resume_grounded" });
+    expect(
+      generatedChoiceAnswerRequest(0, {
+        fieldId: "checkbox-group-products",
+        label: question,
+        question,
+        reason: "Choose every applicable option.",
+        inputType: "multiselect",
+        options: ["Foundry", "Gotham", "Apollo"],
+        aiAutoEligible: true,
+        required: true
+      })
+    ).toMatchObject({
+      fieldId: "checkbox-group-products",
+      controlKind: "multiselect",
+      options: ["Foundry", "Gotham", "Apollo"]
+    });
+  });
+
+  it("normalizes an AI product recommendation to exact checkbox labels", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        response([
+          {
+            fieldId: "checkbox-group-products",
+            status: "grounded",
+            answer: JSON.stringify(["Foundry", "Apollo"]),
+            evidenceRefs: ["resume:experience:0"]
+          }
+        ])
+      )
+    );
+    const generated = await generateOpenApplicationAnswers(
+      { OPENAI_API_KEY: "test-key" } as Env,
+      {
+        fields: [
+          field({
+            fieldId: "checkbox-group-products",
+            questionText:
+              "What are your preferred Palantir products? Please pick 1-2.",
+            controlKind: "multiselect",
+            inputType: "multiselect",
+            options: ["Foundry", "Gotham", "Apollo"]
+          })
+        ],
+        profile: profile()
+      }
+    );
+    expect(
+      JSON.parse(generated.get("checkbox-group-products") || "[]")
+    ).toEqual(["Foundry", "Apollo"]);
   });
 
   it("keeps AI Auto broader than unattended generation without weakening hard exclusions", () => {

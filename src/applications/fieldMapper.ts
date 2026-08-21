@@ -165,6 +165,23 @@ export function deterministicFieldMapping(
     };
   }
 
+  if (
+    field.type?.toLowerCase() === "checkbox" &&
+    /\b(?:consent|privacy|personal\s+data|contact\s+me\s+about\s+future\s+job|future\s+job\s+opportunities)\b/i.test(
+      text
+    )
+  ) {
+    return {
+      fieldId: field.fieldId,
+      canonicalKey: null,
+      confidence: 0.99,
+      requiresUser: true,
+      sensitive: true,
+      valueSource: "missing",
+      evidence: ["User-owned consent checkbox"]
+    };
+  }
+
   const exactAutocomplete: Partial<Record<string, CanonicalProfileKey>> = {
     email: "contact.email",
     tel: "contact.phone",
@@ -663,7 +680,11 @@ async function mapAmbiguousBatch(
   }
 }
 
-export async function mapFormFields(env: Env, fields: FormFieldDescriptor[]) {
+export async function mapFormFields(
+  env: Env,
+  fields: FormFieldDescriptor[],
+  options: { useLlmFallback?: boolean } = {}
+) {
   const results = new Map<string, FieldMapping>();
   const ambiguous: FormFieldDescriptor[] = [];
   for (const field of fields) {
@@ -674,7 +695,11 @@ export async function mapFormFields(env: Env, fields: FormFieldDescriptor[]) {
     }
   }
 
-  if (ambiguous.length === 0 || !env.OPENAI_API_KEY?.trim()) {
+  if (
+    ambiguous.length === 0 ||
+    options.useLlmFallback === false ||
+    !env.OPENAI_API_KEY?.trim()
+  ) {
     return fields
       .filter(
         (field) => field.tag !== "button" && field.controlKind !== "button"

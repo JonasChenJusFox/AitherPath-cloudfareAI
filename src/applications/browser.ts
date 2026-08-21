@@ -18,7 +18,9 @@ import { mapFormFields } from "./fieldMapper";
 import { languageMatrixAnswer, languageMatrixTarget } from "./languageMatrix";
 import {
   assistedOpenAnswerRequest,
-  generatedOpenAnswerValue
+  generatedOpenAnswerKey,
+  generatedOpenAnswerValue,
+  openAnswerQuestionIdentity
 } from "./openAnswerGenerator";
 import { isExplicitPermanentProfileKey, profileValue } from "./profile";
 import {
@@ -794,6 +796,60 @@ function conditionalDateCheckboxAnswerId(field: FormFieldDescriptor) {
   return groupKey ? `checkbox-group-${hashString(groupKey)}` : undefined;
 }
 
+function nativeCheckboxGroupKey(field: FormFieldDescriptor) {
+  if (
+    field.tag !== "input" ||
+    field.type?.toLowerCase() !== "checkbox" ||
+    conditionalDateCheckboxGroupKey(field)
+  ) {
+    return undefined;
+  }
+  const questionIdentity = [field.sectionHeading, field.questionText]
+    .map((value) => clean(value))
+    .filter(Boolean)
+    .join(" ")
+    .normalize("NFKC")
+    .toLowerCase();
+  const groupedName = /\[\]$/.test(clean(field.name));
+  const groupedPrompt =
+    /\b(?:check\s+all|select\s+all|pick\s+\d|select\s+\d|choose\s+\d|preferred\b.*\bproducts?)\b/i.test(
+      questionIdentity
+    );
+  return questionIdentity && (groupedName || groupedPrompt)
+    ? questionIdentity
+    : undefined;
+}
+
+function nativeCheckboxGroupAnswerId(field: FormFieldDescriptor) {
+  const groupKey = nativeCheckboxGroupKey(field);
+  return groupKey ? `checkbox-group-${hashString(groupKey)}` : undefined;
+}
+
+function generatedNativeCheckboxGroupAnswerValue(
+  state: GeneratedApplicationAnswerState | undefined,
+  pageIndex: number,
+  field: FormFieldDescriptor
+) {
+  const answerId = nativeCheckboxGroupAnswerId(field);
+  if (!answerId) return undefined;
+  const draft = state?.[generatedOpenAnswerKey(pageIndex, answerId)];
+  return draft?.questionIdentity ===
+    openAnswerQuestionIdentity(
+      clean(field.questionText) || applicationQuestionText(field)
+    )
+    ? draft.value.trim() || undefined
+    : undefined;
+}
+
+function isProfessionalPreferenceCheckboxGroup(field: FormFieldDescriptor) {
+  return Boolean(
+    nativeCheckboxGroupKey(field) &&
+    /\b(?:preferred|preference|most interested|product\(s\)|products?)\b/i.test(
+      clean(field.questionText) || applicationQuestionText(field)
+    )
+  );
+}
+
 function offerDeadlineAnswer(fields: ResolvedField[]) {
   const controller = fields.find(
     (field) =>
@@ -835,12 +891,19 @@ export function currentRunAnswerForDescriptor(
   if (stableDeadlineAnswer) return stableDeadlineAnswer;
   const groupAnswerId = nativeRadioGroupAnswerId(descriptor);
   const checkboxAnswerId = conditionalDateCheckboxAnswerId(descriptor);
-  if (!groupAnswerId && !checkboxAnswerId) return answers[descriptor.fieldId];
+  const nativeCheckboxAnswerId = nativeCheckboxGroupAnswerId(descriptor);
+  if (!groupAnswerId && !checkboxAnswerId && !nativeCheckboxAnswerId) {
+    return answers[descriptor.fieldId];
+  }
 
   // The group ID includes the normalized shared prompt. Do not reuse legacy
   // per-option IDs here: a dynamic ATS can keep the same radio controls while
   // changing the legal question they represent.
-  return answers[groupAnswerId || checkboxAnswerId!]?.trim() || undefined;
+  return (
+    answers[
+      groupAnswerId || checkboxAnswerId || nativeCheckboxAnswerId!
+    ]?.trim() || undefined
+  );
 }
 
 function waitingInputType(
@@ -1088,6 +1151,7 @@ export function waitingFieldsForResolvedFields(
   const waitingFields: ApplicationWaitingField[] = [];
   const visitedRadioGroups = new Set<string>();
   const visitedDateCheckboxGroups = new Set<string>();
+  const visitedCheckboxGroups = new Set<string>();
   const deadlineAnswer = offerDeadlineAnswer(fields);
 
   for (const field of fields) {
@@ -1138,6 +1202,61 @@ export function waitingFieldsForResolvedFields(
           )
           .filter(Boolean),
         required: true
+      });
+      continue;
+    }
+    const checkboxGroupKey = nativeCheckboxGroupKey(field.descriptor);
+    if (checkboxGroupKey) {
+      if (visitedCheckboxGroups.has(checkboxGroupKey)) continue;
+      visitedCheckboxGroups.add(checkboxGroupKey);
+      const group = fields.filter(
+        (candidate) =>
+          nativeCheckboxGroupKey(candidate.descriptor) === checkboxGroupKey
+      );
+      const selected = group.some(
+        (candidate) =>
+          candidate.value &&
+          expectedCheckStateForField(
+            "checkbox",
+            candidate.descriptor,
+            candidate.value
+          ).checked === true
+      );
+      const failed = group.some((candidate) =>
+        fillFailures.has(candidate.descriptor.fieldId)
+      );
+      if (selected && !failed) continue;
+      const question =
+        clean(group[0].descriptor.questionText) ||
+        applicationQuestionText(group[0].descriptor);
+      const sensitive = group.some((candidate) => candidate.mapping.sensitive);
+      const preference = group.some((candidate) =>
+        isProfessionalPreferenceCheckboxGroup(candidate.descriptor)
+      );
+      waitingFields.push({
+        fieldId:
+          nativeCheckboxGroupAnswerId(group[0].descriptor) ||
+          group[0].descriptor.fieldId,
+        label: question || "Choose every applicable option",
+        question,
+        reason: failed
+          ? "The selected options could not be applied."
+          : "Choose every applicable option.",
+        canonicalKey: null,
+        answerScope: "checkbox_group",
+        sensitive,
+        ...(preference && !sensitive ? { aiAutoEligible: true as const } : {}),
+        inputType: "multiselect",
+        options: group
+          .map((candidate) =>
+            clean(
+              candidate.descriptor.label || candidate.descriptor.currentValue
+            )
+          )
+          .filter(Boolean),
+        required:
+          group.some((candidate) => candidate.descriptor.required) ||
+          /\b(?:pick|select|choose|check)\b/i.test(question)
       });
       continue;
     }
@@ -1490,6 +1609,50 @@ export function normalizeResolvedConditionalCheckboxGroups(
       clean(field.descriptor.label || field.descriptor.currentValue)
     );
     const selected = parseMultiSelectValues(sharedAnswer, options).map(
+      normalizeOptionText
+    );
+    if (selected.length === 0) continue;
+    for (const index of indexes) {
+      const field = normalized[index];
+      const option = clean(
+        field.descriptor.label || field.descriptor.currentValue
+      );
+      normalized[index] = {
+        ...field,
+        value: selected.includes(normalizeOptionText(option)) ? option : "No"
+      };
+    }
+  }
+  return normalized;
+}
+
+/** Apply one grouped user/AI selection to a native checkbox option set. */
+export function normalizeResolvedNativeCheckboxGroups(fields: ResolvedField[]) {
+  const normalized = fields.map((field) => ({
+    ...field,
+    mapping: { ...field.mapping }
+  }));
+  const indexesByGroup = new Map<string, number[]>();
+  normalized.forEach((field, index) => {
+    const key = nativeCheckboxGroupKey(field.descriptor);
+    if (!key) return;
+    const indexes = indexesByGroup.get(key) || [];
+    indexes.push(index);
+    indexesByGroup.set(key, indexes);
+  });
+  for (const indexes of indexesByGroup.values()) {
+    const group = indexes.map((index) => normalized[index]);
+    const shared = group.find(
+      (field) =>
+        (field.mapping.valueSource === "saved_answer" ||
+          field.mapping.valueSource === "generated") &&
+        field.value
+    );
+    if (!shared?.value) continue;
+    const options = group.map((field) =>
+      clean(field.descriptor.label || field.descriptor.currentValue)
+    );
+    const selected = parseMultiSelectValues(shared.value, options).map(
       normalizeOptionText
     );
     if (selected.length === 0) continue;
@@ -2221,7 +2384,12 @@ export async function processApplicationPage(
       };
     }
     const descriptors = await discoverFormFields(page);
-    const mappings = await mapFormFields(env, descriptors);
+    // Deterministic ATS/profile rules cover all values that are safe to fill.
+    // An LLM mapping pass adds substantial latency on every DOM rescan and
+    // cannot make an unknown custom question safe, so keep it off the hot path.
+    const mappings = await mapFormFields(env, descriptors, {
+      useLlmFallback: false
+    });
     const answers = input.answers || {};
     const baseSavedAnswerCandidates = input.savedAnswerCandidates || [];
     const retrievedCandidatesByFieldId = new Map<
@@ -2251,45 +2419,46 @@ export async function processApplicationPage(
           );
         })
         .slice(0, 10);
-      const retrievedGroups = await Promise.all(
-        retrievalMappings.map(async (mapping) => {
+      const retrievalQuestions = retrievalMappings
+        .flatMap((mapping) => {
           const descriptor = descriptors.find(
             (field) => field.fieldId === mapping.fieldId
           );
           const question = descriptor
             ? applicationQuestionText(descriptor)
             : "";
-          if (!question) {
-            return { fieldId: mapping.fieldId, candidates: [] };
-          }
-          try {
-            const memories = await retrieveRelevantMemories(
-              env,
-              input.ownerName!,
-              `Job application question: ${question}`,
-              5
-            );
-            return {
-              fieldId: mapping.fieldId,
-              candidates: memories
-                .map(parseSavedAnswerMemory)
-                .filter((candidate): candidate is SavedAnswerCandidate =>
-                  Boolean(candidate)
-                )
-            };
-          } catch {
-            return { fieldId: mapping.fieldId, candidates: [] };
-          }
+          return question ? [question] : [];
         })
-      );
-      for (const group of retrievedGroups) {
+        .filter(
+          (question, index, questions) => questions.indexOf(question) === index
+        );
+      let pageCandidates: SavedAnswerCandidate[] = [];
+      if (retrievalQuestions.length > 0) {
+        try {
+          pageCandidates = (
+            await retrieveRelevantMemories(
+              env,
+              input.ownerName,
+              `Job application questions:\n${retrievalQuestions.join("\n")}`,
+              20
+            )
+          )
+            .map(parseSavedAnswerMemory)
+            .filter((candidate): candidate is SavedAnswerCandidate =>
+              Boolean(candidate)
+            );
+        } catch {
+          pageCandidates = [];
+        }
+      }
+      for (const mapping of retrievalMappings) {
         const candidatesById = new Map(
           baseSavedAnswerCandidates.map((candidate) => [
             candidate.answerId,
             candidate
           ])
         );
-        for (const candidate of group.candidates) {
+        for (const candidate of pageCandidates) {
           const existing = candidatesById.get(candidate.answerId);
           if (
             !existing ||
@@ -2298,7 +2467,7 @@ export async function processApplicationPage(
             candidatesById.set(candidate.answerId, candidate);
           }
         }
-        retrievedCandidatesByFieldId.set(group.fieldId, [
+        retrievedCandidatesByFieldId.set(mapping.fieldId, [
           ...candidatesById.values()
         ]);
       }
@@ -2344,15 +2513,22 @@ export async function processApplicationPage(
         reusableAnswer?.value,
         currentRunOnly
           ? undefined
-          : generatedOpenAnswerValue(
+          : generatedNativeCheckboxGroupAnswerValue(
               input.generatedAnswers,
               input.pageIndex,
-              baseField
-            )
+              descriptor
+            ) ||
+              generatedOpenAnswerValue(
+                input.generatedAnswers,
+                input.pageIndex,
+                baseField
+              )
       );
     });
     const fields = normalizeResolvedConditionalCheckboxGroups(
-      normalizeResolvedNativeRadioGroups(unresolvedRadioFields)
+      normalizeResolvedNativeCheckboxGroups(
+        normalizeResolvedNativeRadioGroups(unresolvedRadioFields)
+      )
     );
 
     // Bind state-changing clicks to the page as it was observed before this

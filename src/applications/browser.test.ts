@@ -17,6 +17,7 @@ import {
   nextRepeatableAction,
   normalizeResolvedNativeRadioGroups,
   normalizeResolvedConditionalCheckboxGroups,
+  normalizeResolvedNativeCheckboxGroups,
   planCustomOptionInteraction,
   profileValueForDescriptor,
   repeatIndexesInDomOrder,
@@ -733,6 +734,68 @@ describe("application browser safety", () => {
     expect(
       waitingFieldsForResolvedFields(completedDates).map((field) => field.label)
     ).toEqual([confirmationQuestion]);
+  });
+
+  it("extracts and fills a prompt-bound professional checkbox group", () => {
+    const question =
+      "What are your preferred Palantir product(s)? Please pick 1-2.";
+    const descriptors = ["Foundry", "Gotham", "Apollo"].map(
+      (label, index) =>
+        ({
+          fieldId: `product-${index}`,
+          tag: "input",
+          type: "checkbox",
+          controlKind: "checkbox",
+          name: "cards[products][field0][]",
+          label,
+          questionText: question,
+          currentValue: label,
+          required: false,
+          locatorHint: 'input[name="cards[products][field0][]"]',
+          locatorIndex: index
+        }) satisfies FormFieldDescriptor
+    );
+    const resolveWith = (answers: Record<string, string>) =>
+      normalizeResolvedNativeCheckboxGroups(
+        descriptors.map((descriptor) =>
+          resolveApplicationField(
+            descriptor,
+            {
+              fieldId: descriptor.fieldId,
+              canonicalKey: null,
+              confidence: 0,
+              requiresUser: true,
+              sensitive: false,
+              valueSource: "missing",
+              evidence: []
+            },
+            currentRunAnswerForDescriptor(descriptor, answers),
+            undefined
+          )
+        )
+      );
+
+    const waiting = waitingFieldsForResolvedFields(resolveWith({}));
+    expect(waiting).toEqual([
+      expect.objectContaining({
+        fieldId: expect.stringMatching(/^checkbox-group-/),
+        label: question,
+        answerScope: "checkbox_group",
+        inputType: "multiselect",
+        options: ["Foundry", "Gotham", "Apollo"],
+        aiAutoEligible: true,
+        required: true
+      })
+    ]);
+    const completed = resolveWith({
+      [waiting[0].fieldId]: JSON.stringify(["Foundry", "Apollo"])
+    });
+    expect(completed.map((field) => field.value)).toEqual([
+      "Foundry",
+      "No",
+      "Apollo"
+    ]);
+    expect(waitingFieldsForResolvedFields(completed)).toEqual([]);
   });
 
   it("does not reuse a grouped radio answer after its shared prompt changes", () => {

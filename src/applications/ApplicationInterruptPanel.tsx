@@ -151,7 +151,9 @@ export function canUseAiAuto(field: WaitingField) {
   return (
     field.aiAutoEligible === true &&
     field.sensitive !== true &&
-    (field.inputType === "text" || field.inputType === "textarea")
+    (field.inputType === "text" ||
+      field.inputType === "textarea" ||
+      field.inputType === "multiselect")
   );
 }
 

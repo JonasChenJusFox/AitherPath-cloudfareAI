@@ -11,6 +11,7 @@ import {
   type GeneratedApplicationAnswerState
 } from "../applications/types";
 import {
+  generatedChoiceAnswerRequest,
   generatedOpenAnswerRequest,
   mergeGeneratedOpenAnswers,
   type GeneratedOpenAnswerRequest
@@ -844,11 +845,27 @@ export class FormFillWorkflow extends AgentWorkflow<
         // a suitable answer to a custom narrative prompt. Eligibility is
         // determined from the actual waiting question below, so include every
         // waiting field and let the fail-closed generation policy decide.
-        const generationRequests = observed.fields
-          .filter((field) => waitingFieldIds.has(field.descriptor.fieldId))
-          .flatMap((field) => {
-            const request = generatedOpenAnswerRequest(pageIndex, field);
-            if (!request) return [];
+        const generationRequests = [
+          ...observed.fields
+            .filter((field) => waitingFieldIds.has(field.descriptor.fieldId))
+            .flatMap((field) => {
+              const request = generatedOpenAnswerRequest(pageIndex, field);
+              return request ? [request] : [];
+            }),
+          ...(observed.interruption?.fields || observed.waitingFields).flatMap(
+            (field) => {
+              const request = generatedChoiceAnswerRequest(pageIndex, field);
+              return request ? [request] : [];
+            }
+          )
+        ]
+          .filter(
+            (request, index, requests) =>
+              requests.findIndex(
+                (candidate) => candidate.stateKey === request.stateKey
+              ) === index
+          )
+          .flatMap((request) => {
             const attemptKey = `${request.stateKey}:${request.questionIdentity}`;
             const existing = generatedAnswers[request.stateKey];
             return attemptedGeneratedAnswerKeys.has(attemptKey) ||

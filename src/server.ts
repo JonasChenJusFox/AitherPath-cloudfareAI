@@ -90,6 +90,7 @@ import {
   assistedOpenAnswerRequest,
   classifyAssistedOpenApplicationQuestion,
   generateOpenApplicationAnswers,
+  generatedChoiceAnswerRequest,
   generatedOpenAnswerDelta,
   generatedOpenAnswerKey,
   openAnswerQuestionIdentity,
@@ -1094,7 +1095,9 @@ export class ChatAgent extends AIChatAgent<Env> {
               fieldId: field.fieldId,
               questionText: question || "",
               controlKind:
-                inputType === "text" || inputType === "textarea"
+                inputType === "text" ||
+                inputType === "textarea" ||
+                inputType === "multiselect"
                   ? inputType
                   : undefined,
               inputType,
@@ -2560,14 +2563,25 @@ export class ChatAgent extends AIChatAgent<Env> {
       const pageWaitingFields = Array.isArray(page.waitingFields)
         ? page.waitingFields.filter((field) => field?.fieldId === fieldId)
         : [];
-      if (fields.length !== 1 || fields[0].mapping?.sensitive === true) {
+      const trustedWaitingField = pageWaitingFields[0];
+      const groupedChoice =
+        trustedWaitingField?.inputType === "multiselect" &&
+        trustedWaitingField.aiAutoEligible === true &&
+        trustedWaitingField.sensitive !== true;
+      if (
+        pageWaitingFields.length !== 1 ||
+        (!groupedChoice &&
+          (fields.length !== 1 || fields[0].mapping?.sensitive === true))
+      ) {
         throw new ApiError(
           "VALIDATION_ERROR",
           "AI Auto is not available for this application question.",
           422
         );
       }
-      const draftRequest = assistedOpenAnswerRequest(pageIndex, fields[0]);
+      const draftRequest = groupedChoice
+        ? generatedChoiceAnswerRequest(pageIndex, trustedWaitingField)
+        : assistedOpenAnswerRequest(pageIndex, fields[0]);
       const targetFieldIndex = page.fields.findIndex(
         (field) => field?.descriptor?.fieldId === fieldId
       );
@@ -2586,15 +2600,15 @@ export class ChatAgent extends AIChatAgent<Env> {
         .sort((left, right) => left.index - right.index)
         .map(({ questionText }) => questionText);
       const waitingQuestion = matchingWaitingFields[0].question;
-      const pageWaitingQuestion = pageWaitingFields[0]?.question;
-      const descriptorQuestion = applicationQuestionText(
-        fields[0].descriptor
-      ).slice(0, 1000);
+      const pageWaitingQuestion = trustedWaitingField?.question;
+      const descriptorQuestion = groupedChoice
+        ? pageWaitingQuestion
+        : applicationQuestionText(fields[0].descriptor).slice(0, 1000);
       if (
         !draftRequest ||
-        pageWaitingFields.length !== 1 ||
         typeof waitingQuestion !== "string" ||
         typeof pageWaitingQuestion !== "string" ||
+        typeof descriptorQuestion !== "string" ||
         openAnswerQuestionIdentity(waitingQuestion) !==
           openAnswerQuestionIdentity(pageWaitingQuestion) ||
         openAnswerQuestionIdentity(waitingQuestion) !==

@@ -268,7 +268,7 @@ export type ApplicationWaitingField = {
   label: string;
   reason: string;
   /** Prevents run-specific grouped choices from becoming profile facts. */
-  answerScope?: "radio_group" | "conditional_group";
+  answerScope?: "radio_group" | "checkbox_group" | "conditional_group";
   /** Internal semantic identity used to save/retrieve a confirmed answer. */
   canonicalKey?: CanonicalProfileKey | null;
   /** Sensitive answers require exact-key reuse; fuzzy RAG reuse is forbidden. */

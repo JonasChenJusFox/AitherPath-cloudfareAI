@@ -79,6 +79,38 @@ describe("application field mapper", () => {
     expect(sponsorship?.sensitive).toBe(true);
   });
 
+  it("keeps future-job contact consent as an explicit user decision", () => {
+    const consent = deterministicFieldMapping(
+      field({
+        type: "checkbox",
+        label:
+          "Palantir Technologies has my consent to contact me about future job opportunities."
+      })
+    );
+    expect(consent).toMatchObject({
+      canonicalKey: null,
+      requiresUser: true,
+      sensitive: true,
+      valueSource: "missing"
+    });
+  });
+
+  it("can skip advisory LLM mapping on the latency-sensitive browser path", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const mappings = await mapFormFields(
+      { OPENAI_API_KEY: "test-key" } as Env,
+      [field({ label: "Unclassified custom question" })],
+      { useLlmFallback: false }
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(mappings[0]).toMatchObject({
+      canonicalKey: null,
+      requiresUser: true,
+      valueSource: "missing"
+    });
+  });
+
   it("recognizes the original resume upload field", () => {
     expect(
       deterministicFieldMapping(
