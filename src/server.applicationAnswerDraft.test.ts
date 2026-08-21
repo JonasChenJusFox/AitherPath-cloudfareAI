@@ -18,7 +18,7 @@ describe("application AI answer-draft safety", () => {
       "private applicationList"
     );
 
-    expect(sanitizer).toContain("field.aiAutoEligible === true");
+    expect(sanitizer).toContain("field.sensitive === false");
     expect(sanitizer).toContain("!sensitive");
     expect(sanitizer).toContain("classifyAssistedOpenApplicationQuestion");
     expect(sanitizer).toContain(
@@ -43,6 +43,7 @@ describe("application AI answer-draft safety", () => {
     expect(draft).toContain("fields.length !== 1");
     expect(draft).toContain("fields[0].mapping?.sensitive === true");
     expect(draft).toContain("assistedOpenAnswerRequest(pageIndex, fields[0])");
+    expect(draft).toContain("surroundingQuestions");
     expect(draft).toContain("pageWaitingFields.length !== 1");
     expect(draft).toContain("applicationQuestionText(");
     expect(draft).toContain("openAnswerQuestionIdentity(descriptorQuestion)");

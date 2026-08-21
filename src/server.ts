@@ -1087,7 +1087,7 @@ export class ChatAgent extends AIChatAgent<Env> {
             : undefined;
           const sensitive = field.sensitive === true;
           const aiAutoEligible =
-            field.aiAutoEligible === true &&
+            field.sensitive === false &&
             !sensitive &&
             Boolean(question) &&
             classifyAssistedOpenApplicationQuestion({
@@ -2568,6 +2568,23 @@ export class ChatAgent extends AIChatAgent<Env> {
         );
       }
       const draftRequest = assistedOpenAnswerRequest(pageIndex, fields[0]);
+      const targetFieldIndex = page.fields.findIndex(
+        (field) => field?.descriptor?.fieldId === fieldId
+      );
+      const surroundingQuestions = page.fields
+        .flatMap((field, index) => {
+          if (index === targetFieldIndex) return [];
+          const request = assistedOpenAnswerRequest(pageIndex, field);
+          return request ? [{ index, questionText: request.questionText }] : [];
+        })
+        .sort((left, right) => {
+          const leftDistance = Math.abs(left.index - targetFieldIndex);
+          const rightDistance = Math.abs(right.index - targetFieldIndex);
+          return leftDistance - rightDistance || left.index - right.index;
+        })
+        .slice(0, 4)
+        .sort((left, right) => left.index - right.index)
+        .map(({ questionText }) => questionText);
       const waitingQuestion = matchingWaitingFields[0].question;
       const pageWaitingQuestion = pageWaitingFields[0]?.question;
       const descriptorQuestion = applicationQuestionText(
@@ -2589,7 +2606,7 @@ export class ChatAgent extends AIChatAgent<Env> {
           422
         );
       }
-      return { draftRequest, page };
+      return { draftRequest, page, surroundingQuestions };
     };
 
     const trusted = resolveTrustedField(current);
@@ -2629,7 +2646,8 @@ export class ChatAgent extends AIChatAgent<Env> {
           page: {
             pageIndex: trusted.page.pageIndex,
             pageTitle: trusted.page.title,
-            ats: trusted.page.ats
+            ats: trusted.page.ats,
+            surroundingQuestions: trusted.surroundingQuestions
           },
           mode: "assisted"
         });

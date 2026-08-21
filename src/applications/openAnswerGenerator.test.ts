@@ -357,6 +357,18 @@ describe("open application answer generator", () => {
         field({ questionText: "Anything else you would like us to know?" })
       )
     ).toMatchObject({ eligible: true, reason: "eligible_resume_grounded" });
+    for (const questionText of [
+      "Tell us one thing that's not on your resume that you're proud of.",
+      "Which software engineering role resonates most with your job search and why?",
+      "Provide any further context on preference."
+    ]) {
+      expect(
+        classifyOpenApplicationQuestion(field({ questionText }))
+      ).toMatchObject({ eligible: false, reason: "not_resume_grounded" });
+      expect(
+        classifyAssistedOpenApplicationQuestion(field({ questionText }))
+      ).toMatchObject({ eligible: true, reason: "eligible_resume_grounded" });
+    }
     expect(
       classifyAssistedOpenApplicationQuestion(
         field({ questionText: "Are you willing to relocate?" })
@@ -407,15 +419,16 @@ describe("open application answer generator", () => {
   });
 
   it("uses the assisted policy only when an explicit draft is requested", async () => {
-    const fetchMock = vi.fn(async () =>
-      response([
-        {
-          fieldId: "favorite-language",
-          status: "grounded",
-          answer: "I prefer Java because I enjoy building reliable services.",
-          evidenceRefs: ["profile:preference:favorite-programming-language"]
-        }
-      ])
+    const fetchMock = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) =>
+        response([
+          {
+            fieldId: "favorite-language",
+            status: "grounded",
+            answer: "I prefer Java because I enjoy building reliable services.",
+            evidenceRefs: ["profile:preference:favorite-programming-language"]
+          }
+        ])
     );
     vi.stubGlobal("fetch", fetchMock);
     const applicant = profile();
@@ -440,6 +453,62 @@ describe("open application answer generator", () => {
     );
     expect(assisted.get("favorite-language")).toMatch(/reliable services/);
     expect(fetchMock).toHaveBeenCalledTimes(1);
+    const requestBody = JSON.parse(
+      String(fetchMock.mock.calls[0]?.[1]?.body)
+    ) as { input: Array<{ role: string; content: string }> };
+    const requestContext = JSON.parse(
+      requestBody.input.find((message) => message.role === "user")?.content ||
+        "{}"
+    ) as { generationMode?: string };
+    expect(requestContext.generationMode).toBe("assisted");
+  });
+
+  it("sends bounded neighboring question context for an assisted follow-up", async () => {
+    const fetchMock = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) =>
+        response([
+          {
+            fieldId: "preference-context",
+            status: "grounded",
+            answer:
+              "I prefer software engineering because it aligns with my backend experience.",
+            evidenceRefs: ["resume:experience:0"]
+          }
+        ])
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await generateOpenApplicationAnswers(
+      { OPENAI_API_KEY: "test-key" } as Env,
+      {
+        fields: [
+          field({
+            fieldId: "preference-context",
+            questionText: "Provide any further context on preference."
+          })
+        ],
+        profile: profile(),
+        mode: "assisted",
+        page: {
+          surroundingQuestions: [
+            "Which engineering role resonates most with your job search and why?",
+            "A".repeat(900),
+            "third",
+            "fourth",
+            "fifth"
+          ]
+        }
+      }
+    );
+
+    const body = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)) as {
+      input: Array<{ role: string; content: string }>;
+    };
+    const user = JSON.parse(
+      body.input.find((message) => message.role === "user")?.content || "{}"
+    ) as { pageContext: { surroundingQuestions: string[] } };
+    expect(user.pageContext.surroundingQuestions).toHaveLength(4);
+    expect(user.pageContext.surroundingQuestions[1]).toHaveLength(500);
   });
 
   it.each([
