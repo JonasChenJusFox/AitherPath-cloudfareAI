@@ -1,4 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type {
+  ApplicationDashboardIssue,
+  ApplicationDashboardSnapshot,
+  ApplicationDashboardTimelineEntry,
+  DashboardTimelineKind
+} from "./dashboard";
 
 type InterruptStatus =
   | "created"
@@ -122,6 +128,84 @@ const STATUS_LABELS: Record<InterruptStatus, string> = {
   failed: "Failed",
   blocked: "Blocked",
   cancelled: "Cancelled"
+};
+
+const DASHBOARD_TIMELINE_LABELS: Record<DashboardTimelineKind, string> = {
+  started: "Application started",
+  status_changed: "Application status changed",
+  browser_opened: "Secure browser session opened",
+  browser_closed: "Secure browser session closed",
+  page_processed: "Application page processed",
+  answers_requested: "User answers requested",
+  answers_received: "User answers received",
+  answer_memory_saved: "Confirmed answers saved for reuse",
+  manual_verification_requested: "Manual verification requested",
+  live_view_opened: "Live View opened",
+  manual_verification_completed: "Manual verification completed",
+  retry_requested: "Browser retry checkpoint created",
+  retry_resumed: "Browser retry resumed",
+  approval_requested: "Final approval requested",
+  approval_recorded: "Final approval decision recorded",
+  approval_uncertain: "Approval delivery needs review",
+  model_generated: "Open-answer model request completed",
+  wait_expired: "Human-input window expired",
+  workflow_failed: "Application workflow stopped",
+  current_status: "Current application status"
+};
+
+const DASHBOARD_ISSUE_LABELS: Record<string, string> = {
+  "identity.fullName": "Full name",
+  "identity.firstName": "First name",
+  "identity.lastName": "Last name",
+  "contact.email": "Email address",
+  "contact.phone": "Phone number",
+  "contact.location": "Location",
+  "contact.address": "Street address",
+  "contact.addressLine2": "Address line 2",
+  "contact.city": "City",
+  "contact.region": "State or region",
+  "contact.postalCode": "Postal code",
+  "contact.country": "Country",
+  "links.linkedin": "LinkedIn profile",
+  "links.github": "GitHub profile",
+  "links.portfolio": "Portfolio",
+  "education.school": "School selection",
+  "education.degree": "Degree",
+  "education.field": "Field of study",
+  "education.startDate": "Education start date",
+  "education.endDate": "Education end date",
+  "work.currentCompany": "Current company",
+  "work.currentTitle": "Current title",
+  "work.description": "Work description",
+  "work.startDate": "Work start date",
+  "work.endDate": "Work end date",
+  "work.availableDate": "Available start date",
+  "work.authorization": "Work authorization",
+  "work.requiresSponsorship": "Sponsorship",
+  "work.salary": "Compensation",
+  "work.remotePreference": "Work-location preference",
+  "preferences.favoriteProgrammingLanguage": "Programming-language preference",
+  "preferences.favoriteProgrammingLanguageReason":
+    "Programming-language explanation",
+  "demographics.gender": "Gender response",
+  "demographics.raceEthnicity": "Race or ethnicity response",
+  "demographics.disabilityStatus": "Disability response",
+  "demographics.veteranStatus": "Veteran response",
+  "resume.skills": "Resume skills",
+  "resume.file": "Resume file",
+  unmapped: "Unrecognized required field"
+};
+
+const DASHBOARD_FAILURE_LABELS: Record<string, string> = {
+  CONTROL_NOT_INTERACTABLE: "Control was not interactive",
+  RESUME_FILE_UNAVAILABLE: "Resume file was unavailable",
+  OPTION_MATCH_FAILED: "A matching option was not found",
+  DATE_VALUE_INVALID: "Date format needs attention",
+  CONTROL_VERIFICATION_FAILED: "Filled value could not be verified",
+  CONTROL_INTERACTION_FAILED: "Control interaction failed",
+  CONTROL_UNSUPPORTED: "Control requires Live View review",
+  SUBMISSION_REJECTED: "Submission was rejected",
+  SUBMISSION_UNCONFIRMED: "Submission could not be confirmed"
 };
 
 async function requestData<T>(path: string, init?: RequestInit): Promise<T> {
@@ -364,8 +448,268 @@ export function GeneratedAnswerPreviewList({
   );
 }
 
+export function formatDashboardPercent(value: number) {
+  const bounded = Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : 0;
+  return `${Math.round(bounded * 100)}%`;
+}
+
+export function formatDashboardDuration(value?: number) {
+  if (!Number.isFinite(value) || (value || 0) < 0) return "—";
+  const totalMinutes = Math.max(0, Math.round((value || 0) / 60_000));
+  if (totalMinutes < 1) return "<1m";
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  return hours > 0 ? `${hours}h ${minutes}m` : `${minutes}m`;
+}
+
+export function dashboardTimelineLabel(kind: string) {
+  return Object.hasOwn(DASHBOARD_TIMELINE_LABELS, kind)
+    ? DASHBOARD_TIMELINE_LABELS[kind as DashboardTimelineKind]
+    : null;
+}
+
+export function dashboardTimelineDetail(
+  entry: ApplicationDashboardTimelineEntry
+) {
+  if (entry.kind === "page_processed") {
+    const page =
+      Number.isSafeInteger(entry.pageIndex) && (entry.pageIndex || 0) >= 0
+        ? `Page ${(entry.pageIndex || 0) + 1}`
+        : "Page";
+    const verified = Number.isSafeInteger(entry.verifiedOperations)
+      ? Math.max(0, entry.verifiedOperations || 0)
+      : 0;
+    const failed = Number.isSafeInteger(entry.failedOperations)
+      ? Math.max(0, entry.failedOperations || 0)
+      : 0;
+    return `${page} · ${verified} verified · ${failed} failed`;
+  }
+  if (
+    entry.kind === "answers_received" &&
+    Number.isSafeInteger(entry.fieldCount)
+  ) {
+    return `${Math.max(0, entry.fieldCount || 0)} field(s) confirmed`;
+  }
+  if (entry.kind === "approval_recorded" && entry.approved !== undefined) {
+    return entry.approved ? "Submission approved" : "Submission declined";
+  }
+  if (
+    entry.kind === "model_generated" &&
+    Number.isSafeInteger(entry.totalTokens)
+  ) {
+    return `${Math.max(0, entry.totalTokens || 0).toLocaleString()} tokens`;
+  }
+  if (
+    (entry.kind === "status_changed" || entry.kind === "current_status") &&
+    entry.status &&
+    Object.hasOwn(STATUS_LABELS, entry.status)
+  ) {
+    return STATUS_LABELS[entry.status as InterruptStatus];
+  }
+  return null;
+}
+
+function dashboardIssueLabel(issue: ApplicationDashboardIssue) {
+  return DASHBOARD_ISSUE_LABELS[issue.canonicalKey] || "Supported form field";
+}
+
+function dashboardIssueDetail(issue: ApplicationDashboardIssue) {
+  if (
+    issue.failureCode &&
+    Object.hasOwn(DASHBOARD_FAILURE_LABELS, issue.failureCode)
+  ) {
+    return DASHBOARD_FAILURE_LABELS[issue.failureCode];
+  }
+  return issue.outcome === "fill_failed"
+    ? "Automatic filling needs attention"
+    : "Profile data or confirmation was needed";
+}
+
+function DashboardTime({ value }: { value: number }) {
+  if (!Number.isSafeInteger(value) || value < 0) return null;
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return null;
+  return (
+    <time dateTime={date.toISOString()}>
+      {new Intl.DateTimeFormat(undefined, {
+        month: "short",
+        day: "numeric",
+        hour: "numeric",
+        minute: "2-digit"
+      }).format(date)}
+    </time>
+  );
+}
+
+export function ApplicationDashboardView({
+  dashboard
+}: {
+  dashboard: ApplicationDashboardSnapshot;
+}) {
+  const summary = dashboard.summary;
+  return (
+    <section
+      className="application-dashboard"
+      aria-label="Application insights"
+    >
+      <div className="application-dashboard-range">
+        Last {dashboard.rangeDays} days · updated{" "}
+        <DashboardTime value={dashboard.generatedAt} />
+      </div>
+
+      <dl className="application-dashboard-kpis">
+        <div>
+          <dt>Applications</dt>
+          <dd>{summary.totalRuns.toLocaleString()}</dd>
+        </div>
+        <div>
+          <dt>Submission rate</dt>
+          <dd>{formatDashboardPercent(summary.submissionRate)}</dd>
+        </div>
+        <div>
+          <dt>Auto-fill rate</dt>
+          <dd>{formatDashboardPercent(summary.autoFillRate)}</dd>
+        </div>
+        <div>
+          <dt>Median completion</dt>
+          <dd>{formatDashboardDuration(summary.medianDurationMs)}</dd>
+        </div>
+      </dl>
+
+      <div
+        className="application-dashboard-assists"
+        aria-label="Manual assists"
+      >
+        <span>
+          <strong>{summary.retryCount.toLocaleString()}</strong> retries
+        </span>
+        <span>
+          <strong>{summary.takeoverCount.toLocaleString()}</strong> manual
+          takeovers
+        </span>
+        <span>
+          <strong>{summary.activeRuns.toLocaleString()}</strong> active
+        </span>
+      </div>
+
+      {summary.totalTokens > 0 && (
+        <p className="application-dashboard-usage">
+          Open-answer AI usage: {summary.totalTokens.toLocaleString()} tokens
+          across {summary.modelRequests.toLocaleString()} request
+          {summary.modelRequests === 1 ? "" : "s"}.
+        </p>
+      )}
+
+      {dashboard.topIssues.length > 0 && (
+        <section className="application-dashboard-section">
+          <h3>Autofill gaps</h3>
+          <ul className="application-dashboard-issues">
+            {dashboard.topIssues.slice(0, 5).map((issue, index) => (
+              <li
+                key={`${issue.canonicalKey}:${issue.outcome}:${issue.failureCode || "none"}:${index}`}
+              >
+                <div>
+                  <strong>{dashboardIssueLabel(issue)}</strong>
+                  <small>{dashboardIssueDetail(issue)}</small>
+                </div>
+                <span aria-label={`${issue.count} occurrences`}>
+                  {issue.count}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      <section className="application-dashboard-section">
+        <h3>Recent applications</h3>
+        {dashboard.recentRuns.length > 0 ? (
+          <div className="application-dashboard-runs">
+            {dashboard.recentRuns.map((run) => {
+              const hasKnownStatus = Object.hasOwn(STATUS_LABELS, run.status);
+              const statusLabel = hasKnownStatus
+                ? STATUS_LABELS[run.status as InterruptStatus]
+                : "Status unavailable";
+              const safeTimeline = run.timeline.flatMap((entry) => {
+                const label = dashboardTimelineLabel(entry.kind);
+                return label ? [{ entry, label }] : [];
+              });
+              return (
+                <details key={run.runId}>
+                  <summary>
+                    <span>
+                      <strong>{run.jobTitle || "Application draft"}</strong>
+                      {run.company && <small>{run.company}</small>}
+                    </span>
+                    <span
+                      className={`application-status${hasKnownStatus ? ` application-status-${run.status}` : ""}`}
+                    >
+                      {statusLabel}
+                    </span>
+                  </summary>
+                  <div className="application-dashboard-run-meta">
+                    <span>
+                      {run.metrics.verifiedFieldOperations} verified auto-fill
+                      operation
+                      {run.metrics.verifiedFieldOperations === 1 ? "" : "s"}
+                    </span>
+                    {run.durationMs !== undefined && (
+                      <span>{formatDashboardDuration(run.durationMs)}</span>
+                    )}
+                  </div>
+                  {safeTimeline.length > 0 && (
+                    <ol
+                      className="application-dashboard-timeline"
+                      aria-label="Safe application execution timeline"
+                    >
+                      {safeTimeline.map(({ entry, label }, index) => {
+                        const detail = dashboardTimelineDetail(entry);
+                        return (
+                          <li key={`${entry.kind}:${entry.createdAt}:${index}`}>
+                            <span aria-hidden="true" />
+                            <div>
+                              <strong>{label}</strong>
+                              {detail && <small>{detail}</small>}
+                              <DashboardTime value={entry.createdAt} />
+                            </div>
+                          </li>
+                        );
+                      })}
+                    </ol>
+                  )}
+                  {run.timelineOmittedCount > 0 && (
+                    <small className="application-dashboard-omitted">
+                      {run.timelineOmittedCount} earlier execution event
+                      {run.timelineOmittedCount === 1 ? " was" : "s were"}
+                      omitted.
+                    </small>
+                  )}
+                </details>
+              );
+            })}
+          </div>
+        ) : (
+          <p className="application-dashboard-empty">
+            No application runs are available in this period yet.
+          </p>
+        )}
+      </section>
+
+      <p className="application-dashboard-privacy">
+        This activity view contains status and value-free operation telemetry
+        only. It does not show form answers, URLs, or private model reasoning.
+      </p>
+    </section>
+  );
+}
+
 export function ApplicationInterruptPanel({ enabled }: { enabled: boolean }) {
   const [applications, setApplications] = useState<ApplicationDetail[]>([]);
+  const [dashboard, setDashboard] =
+    useState<ApplicationDashboardSnapshot | null>(null);
+  const [activePanelView, setActivePanelView] = useState<"task" | "insights">(
+    "task"
+  );
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const answersRef = useRef<Record<string, string>>({});
   const aiAssistedFieldIds = useRef<Set<string>>(new Set());
@@ -382,21 +726,27 @@ export function ApplicationInterruptPanel({ enabled }: { enabled: boolean }) {
   const refresh = useCallback(async () => {
     if (!enabled) return;
     try {
-      let data: { applications?: ApplicationDetail[] };
+      let data: {
+        applications?: ApplicationDetail[];
+        dashboard?: ApplicationDashboardSnapshot;
+      };
       try {
-        data = await requestData<{ applications?: ApplicationDetail[] }>(
-          "/api/applications"
-        );
+        data = await requestData<{
+          applications?: ApplicationDetail[];
+          dashboard?: ApplicationDashboardSnapshot;
+        }>("/api/applications");
       } catch {
         // A hibernated Durable Object can briefly fail its first wake-up
         // request. GET is side-effect free, so retry it once instead of
         // surfacing a transient provider error as a broken HITL task.
         await new Promise((resolve) => window.setTimeout(resolve, 350));
-        data = await requestData<{ applications?: ApplicationDetail[] }>(
-          "/api/applications"
-        );
+        data = await requestData<{
+          applications?: ApplicationDetail[];
+          dashboard?: ApplicationDashboardSnapshot;
+        }>("/api/applications");
       }
       setApplications(data.applications || []);
+      setDashboard(data.dashboard || null);
       setError(null);
     } catch (refreshError) {
       setError(
@@ -410,6 +760,8 @@ export function ApplicationInterruptPanel({ enabled }: { enabled: boolean }) {
   useEffect(() => {
     if (!enabled) {
       setApplications([]);
+      setDashboard(null);
+      setActivePanelView("task");
       setError(null);
       return;
     }
@@ -423,6 +775,10 @@ export function ApplicationInterruptPanel({ enabled }: { enabled: boolean }) {
       applications.find((item) => ACTIVE_STATUSES.has(item.run.status)) || null,
     [applications]
   );
+  useEffect(() => {
+    if (!dashboard) setActivePanelView("task");
+    else if (!application) setActivePanelView("insights");
+  }, [application, dashboard]);
   const fields = useMemo(
     () => (application ? latestWaitingFields(application) : []),
     [application]
@@ -626,9 +982,12 @@ export function ApplicationInterruptPanel({ enabled }: { enabled: boolean }) {
 
   const status: InterruptStatus =
     application?.interrupt?.status || application?.run.status || "created";
-  const title = application
-    ? application.run.jobTitle || "Application task"
-    : "Application control";
+  const title =
+    activePanelView === "insights" && dashboard
+      ? "Application insights"
+      : application
+        ? application.run.jobTitle || "Application task"
+        : "Application control";
 
   return (
     <aside
@@ -638,7 +997,9 @@ export function ApplicationInterruptPanel({ enabled }: { enabled: boolean }) {
       <div className="application-interrupt-header">
         <div>
           <span className="application-interrupt-eyebrow">
-            Human in the loop
+            {activePanelView === "insights" && dashboard
+              ? "Auto apply"
+              : "Human in the loop"}
           </span>
           <strong>{title}</strong>
         </div>
@@ -658,7 +1019,41 @@ export function ApplicationInterruptPanel({ enabled }: { enabled: boolean }) {
       </div>
 
       {!collapsed && (
-        <div className="application-interrupt-body">
+        <div
+          className={`application-interrupt-body${
+            activePanelView === "insights" && dashboard ? " is-insights" : ""
+          }`}
+        >
+          {dashboard && (
+            <div
+              className="application-panel-tabs"
+              role="tablist"
+              aria-label="Application panel view"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activePanelView === "task"}
+                className={activePanelView === "task" ? "is-active" : ""}
+                onClick={() => setActivePanelView("task")}
+              >
+                Task
+                {application && <span aria-label="Active task" />}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activePanelView === "insights"}
+                className={activePanelView === "insights" ? "is-active" : ""}
+                onClick={() => setActivePanelView("insights")}
+              >
+                Insights
+              </button>
+            </div>
+          )}
+          {activePanelView === "insights" && dashboard && (
+            <ApplicationDashboardView dashboard={dashboard} />
+          )}
           {application ? (
             <>
               <div className="application-interrupt-meta">

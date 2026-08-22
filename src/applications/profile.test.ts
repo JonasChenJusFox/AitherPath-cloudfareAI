@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { buildApplicantProfile, profileValue } from "./profile";
+import {
+  buildApplicantProfile,
+  profileValue,
+  structuredLocationParts
+} from "./profile";
 import type { MemoryEntry } from "../agent/types";
 import type { ResumeProfile } from "../resume/types";
 
@@ -79,5 +83,47 @@ describe("application applicant profile", () => {
         "work.availableDate"
       )
     ).toBe("2026-09-01");
+  });
+
+  it("derives only high-confidence components from an explicit resume location", () => {
+    expect(structuredLocationParts("New York, NY 10001, USA")).toEqual({
+      city: "New York",
+      region: "NY",
+      postalCode: "10001",
+      country: "USA"
+    });
+    expect(structuredLocationParts("Greater New York Area")).toEqual({});
+
+    const profile = buildApplicantProfile(
+      { ...resume, location: "New York, NY 10001, USA" },
+      []
+    );
+    expect(profile.contact).toMatchObject({
+      location: "New York, NY 10001, USA",
+      city: "New York",
+      region: "NY",
+      postalCode: "10001",
+      country: "USA"
+    });
+    expect(profile.contact.address).toBeUndefined();
+  });
+
+  it("prefers exact saved address components and recognizes zip aliases", () => {
+    const profile = buildApplicantProfile(
+      { ...resume, location: "New York, NY 10001, USA" },
+      [
+        memory("profile:city", "Brooklyn"),
+        memory("profile:zipcode", "11201"),
+        memory("profile:address_line_2", "Apartment 4B"),
+        memory("profile:country", "United States")
+      ]
+    );
+
+    expect(profile.contact).toMatchObject({
+      city: "Brooklyn",
+      postalCode: "11201",
+      addressLine2: "Apartment 4B",
+      country: "United States"
+    });
   });
 });

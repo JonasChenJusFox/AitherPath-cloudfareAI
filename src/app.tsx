@@ -2,6 +2,7 @@ import {
   Suspense,
   useCallback,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -23,6 +24,15 @@ import { Streamdown } from "streamdown";
 import { code } from "@streamdown/code";
 import { ApplicationInterruptPanel } from "./applications/ApplicationInterruptPanel";
 import {
+  activateFreshAccountChat,
+  beginFreshBrowserChatSession,
+  mergeBrowserChatReviews,
+  visibleAccountChatReviews,
+  type BrowserChatDeletion,
+  type BrowserChatReview as ChatReview
+} from "./chat/browserChatSession";
+import {
+  autoApplicationPrompt,
   directApplicationPrompt,
   jobEvaluationPrompt,
   parseJobToolResult,
@@ -46,23 +56,23 @@ import {
   CheckIcon,
   ListIcon,
   BriefcaseIcon,
-  CalendarBlankIcon,
-  ArrowRightIcon
+  ArrowRightIcon,
+  UploadSimpleIcon,
+  LinkedinLogoIcon,
+  GoogleLogoIcon,
+  ClockCounterClockwiseIcon,
+  SparkleIcon,
+  SignOutIcon,
+  CheckCircleIcon
 } from "@phosphor-icons/react";
 
 // Image attachments are optional, but the helper keeps the message format small and predictable.
 
 const CHAT_REVIEW_LIMIT = 30;
 const USER_ID_KEY = "workinghelper_user_id";
+const CHAT_DELETION_STORAGE_PREFIX = "workinghelper_chat_deletions_";
 const CHAT_MIGRATION_PENDING_PREFIX = "workinghelper_chat_migration_pending_";
 const CHAT_MIGRATION_COMPLETE_PREFIX = "workinghelper_chat_migration_complete_";
-
-type ChatReview = {
-  id: string;
-  title: string;
-  createdAt?: number;
-  updatedAt: number;
-};
 
 type AccountChatsPayload = {
   success?: boolean;
@@ -103,6 +113,11 @@ type LinkedInStatus = {
   error?: string;
 };
 
+type ResumeUploadStatus = {
+  state: "idle" | "loading" | "success" | "error";
+  message: string;
+};
+
 interface Attachment {
   id: string;
   file: File;
@@ -127,6 +142,10 @@ function getReviewStorageKey(userId: string) {
   return `workinghelper_chat_reviews_${userId}`;
 }
 
+function getReviewDeletionStorageKey(userId: string) {
+  return `${CHAT_DELETION_STORAGE_PREFIX}${userId}`;
+}
+
 function createEmptyReview(): ChatReview {
   return {
     id: createId("chat"),
@@ -135,25 +154,96 @@ function createEmptyReview(): ChatReview {
   };
 }
 
-function loadChatReviews(userId: string) {
+function loadStoredChatReviews(userId: string): ChatReview[] {
   const raw = localStorage.getItem(getReviewStorageKey(userId));
-  if (!raw) return [createEmptyReview()];
+  if (!raw) return [];
 
   try {
     const reviews = JSON.parse(raw) as ChatReview[];
-    return reviews.length > 0
-      ? reviews.slice(0, CHAT_REVIEW_LIMIT)
-      : [createEmptyReview()];
+    return Array.isArray(reviews) ? reviews : [];
   } catch {
-    return [createEmptyReview()];
+    return [];
   }
 }
 
-function saveChatReviews(userId: string, reviews: ChatReview[]) {
-  localStorage.setItem(
-    getReviewStorageKey(userId),
-    JSON.stringify(reviews.slice(0, CHAT_REVIEW_LIMIT))
+function loadChatReviewDeletions(userId: string): BrowserChatDeletion[] {
+  const raw = localStorage.getItem(getReviewDeletionStorageKey(userId));
+  if (!raw) return [];
+
+  try {
+    const deletions = JSON.parse(raw) as BrowserChatDeletion[];
+    return Array.isArray(deletions) ? deletions : [];
+  } catch {
+    return [];
+  }
+}
+
+function loadChatReviews(userId: string) {
+  const reviews = mergeBrowserChatReviews(
+    [],
+    loadStoredChatReviews(userId),
+    loadChatReviewDeletions(userId),
+    CHAT_REVIEW_LIMIT
   );
+  return reviews.length > 0 ? reviews : [createEmptyReview()];
+}
+
+async function withChatStorageLock<T>(
+  userId: string,
+  operation: () => T | Promise<T>
+): Promise<T> {
+  const lockManager =
+    typeof navigator === "undefined"
+      ? undefined
+      : (
+          navigator as Navigator & {
+            locks?: {
+              request: <Value>(
+                name: string,
+                callback: () => Value | PromiseLike<Value>
+              ) => Promise<Value>;
+            };
+          }
+        ).locks;
+
+  if (!lockManager) return operation();
+  return lockManager.request(`workinghelper-chat-storage-${userId}`, operation);
+}
+
+async function saveChatReviews(userId: string, reviews: ChatReview[]) {
+  return withChatStorageLock(userId, () => {
+    const merged = mergeBrowserChatReviews(
+      reviews,
+      loadStoredChatReviews(userId),
+      loadChatReviewDeletions(userId),
+      CHAT_REVIEW_LIMIT
+    );
+    localStorage.setItem(getReviewStorageKey(userId), JSON.stringify(merged));
+  });
+}
+
+async function deleteStoredChatReview(userId: string, reviewId: string) {
+  return withChatStorageLock(userId, () => {
+    const deletedAt = Date.now();
+    const remaining = loadStoredChatReviews(userId).filter(
+      (review) => review.id !== reviewId
+    );
+    const deletions = [
+      { id: reviewId, deletedAt },
+      ...loadChatReviewDeletions(userId).filter(
+        (deletion) => deletion.id !== reviewId
+      )
+    ].sort((left, right) => right.deletedAt - left.deletedAt);
+
+    localStorage.setItem(
+      getReviewStorageKey(userId),
+      JSON.stringify(remaining)
+    );
+    localStorage.setItem(
+      getReviewDeletionStorageKey(userId),
+      JSON.stringify(deletions)
+    );
+  });
 }
 
 function getLegacyChatMigrationPayload(
@@ -283,18 +373,28 @@ function WelcomeScreen({
     <main className="welcome-shell">
       <div className="welcome-glow welcome-glow-one" aria-hidden="true" />
       <div className="welcome-glow welcome-glow-two" aria-hidden="true" />
+      <div className="welcome-brand" aria-label="AitherPath">
+        <span className="welcome-brand-mark" aria-hidden="true">
+          <SparkleIcon size={18} weight="fill" />
+        </span>
+        <span>
+          <strong>AitherPath</strong>
+          <small>AI career workspace</small>
+        </span>
+      </div>
       <section className="welcome-panel" aria-labelledby="welcome-title">
-        <div className="welcome-panel-inner">
-          <div className="welcome-mark" aria-hidden="true">
-            <ChatCircleDotsIcon size={22} weight="fill" />
+        <div className="welcome-panel-inner welcome-copy">
+          <div className="app-section-label">
+            <span aria-hidden="true" />
+            AI career copilot
           </div>
-          <Badge variant="secondary">AitherPath AI Assistant Agent</Badge>
           <h1 id="welcome-title" className="welcome-title">
-            All work, in one.
+            Your next move,
+            <span> made simpler.</span>
           </h1>
           <p className="welcome-subtitle">
-            Find opportunities, manage communication, and keep your next move
-            organized with an AI assistant that can take action for you.
+            Bring job discovery, application support, and career context into
+            one calm workspace built to move at your pace.
           </p>
 
           <div
@@ -304,42 +404,65 @@ function WelcomeScreen({
             <div className="welcome-feature">
               <ChatCircleDotsIcon size={20} />
               <div>
-                <strong>AI chat</strong>
-                <span>
-                  Ask naturally and keep context across conversations.
-                </span>
-              </div>
-            </div>
-            <div className="welcome-feature">
-              <PaperPlaneRightIcon size={20} />
-              <div>
-                <strong>Automate email</strong>
-                <span>Draft and send Gmail messages with your approval.</span>
+                <strong>Ask naturally</strong>
+                <span>Start every visit with a clean, focused chat.</span>
               </div>
             </div>
             <div className="welcome-feature">
               <BriefcaseIcon size={20} />
               <div>
-                <strong>Find jobs</strong>
+                <strong>Apply with context</strong>
                 <span>
-                  Search roles by title, location, and your preferences.
+                  Use your resume and profile to prepare applications.
                 </span>
               </div>
             </div>
             <div className="welcome-feature">
-              <CalendarBlankIcon size={20} />
+              <LinkedinLogoIcon size={20} />
               <div>
-                <strong>Plan your calendar</strong>
-                <span>
-                  Check availability and schedule meetings with Google Calendar.
-                </span>
+                <strong>Connect your network</strong>
+                <span>Bring LinkedIn job context into your workspace.</span>
+              </div>
+            </div>
+            <div className="welcome-feature">
+              <ClockCounterClockwiseIcon size={20} />
+              <div>
+                <strong>Keep useful history</strong>
+                <span>Return to earlier research only when you choose.</span>
               </div>
             </div>
           </div>
+        </div>
 
+        <aside className="welcome-auth-card" aria-label="Sign in options">
+          <div className="welcome-auth-visual" aria-hidden="true">
+            <div className="welcome-auth-orbit welcome-auth-orbit-one" />
+            <div className="welcome-auth-orbit welcome-auth-orbit-two" />
+            <span className="welcome-auth-icon">
+              <PaperPlaneRightIcon size={26} weight="fill" />
+            </span>
+          </div>
+          <div className="welcome-auth-copy">
+            <span className="welcome-auth-eyebrow">Ready when you are</span>
+            <h2>Build a workspace that remembers what matters.</h2>
+            <p>
+              Sign in to sync chats, your resume, and connected career tools
+              across devices.
+            </p>
+          </div>
+          <div className="welcome-trust-list" aria-label="Account benefits">
+            <span>
+              <CheckCircleIcon size={16} weight="fill" /> Private profile memory
+            </span>
+            <span>
+              <CheckCircleIcon size={16} weight="fill" /> Cross-device chat
+              history
+            </span>
+          </div>
           <div className="welcome-actions">
             <button type="button" className="welcome-primary" onClick={onLogin}>
-              Log in with Google
+              <GoogleLogoIcon size={19} weight="bold" />
+              Continue with Google
               <ArrowRightIcon size={18} />
             </button>
             <button
@@ -347,14 +470,14 @@ function WelcomeScreen({
               className="welcome-secondary"
               onClick={onAnonymousLogin}
             >
-              Anonymous login
+              Continue without an account
             </button>
           </div>
           <p className="welcome-footnote">
-            Log in to keep your profile memory across chats and devices.
-            Anonymous mode is for quick testing.
+            Anonymous mode stays in this browser. A new conversation opens on
+            every visit either way.
           </p>
-        </div>
+        </aside>
       </section>
     </main>
   );
@@ -437,6 +560,7 @@ function JobEvaluationCard({
 }) {
   const recommendedPrompt = recommendedApplicationPrompt(card);
   const directPrompt = directApplicationPrompt(card);
+  const autoApplyPrompt = autoApplicationPrompt(card);
   const evaluationPrompt = jobEvaluationPrompt(card);
   const statusLabel =
     card.status === "evaluated"
@@ -460,7 +584,19 @@ function JobEvaluationCard({
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="min-w-0">
           <h3 className="font-semibold text-kumo-default break-words">
-            {card.title}
+            {card.viewUrl ? (
+              <a
+                href={card.viewUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="underline-offset-2 hover:text-kumo-brand hover:underline"
+                aria-label={`View ${card.title} job details`}
+              >
+                {card.title}
+              </a>
+            ) : (
+              card.title
+            )}
           </h3>
           <p className="text-sm text-kumo-inactive break-words">
             {card.company} · {card.location}
@@ -499,24 +635,15 @@ function JobEvaluationCard({
           Application actions
         </p>
         <div className="flex flex-wrap gap-2">
-          {card.recommendation === "recommended" && recommendedPrompt && (
+          {autoApplyPrompt && (
             <button
               type="button"
               disabled={disabled}
-              onClick={() => onPrompt(recommendedPrompt)}
+              onClick={() => onPrompt(autoApplyPrompt)}
               className="rounded-lg bg-kumo-brand px-3 py-2 text-sm font-medium text-white disabled:opacity-50"
+              aria-label={`Start Auto Apply for ${card.title}`}
             >
-              Apply recommended job
-            </button>
-          )}
-          {card.recommendation !== "recommended" && directPrompt && (
-            <button
-              type="button"
-              disabled={disabled}
-              onClick={() => onPrompt(directPrompt)}
-              className="rounded-lg border border-kumo-line px-3 py-2 text-sm font-medium text-kumo-default disabled:opacity-50"
-            >
-              Direct apply
+              Auto Apply
             </button>
           )}
           {card.status === "not_evaluated" && evaluationPrompt && (
@@ -533,20 +660,21 @@ function JobEvaluationCard({
             <a
               href={card.viewUrl}
               target="_blank"
-              rel="noreferrer"
-              className="rounded-lg px-3 py-2 text-sm font-medium text-kumo-brand underline-offset-2 hover:underline"
+              rel="noopener noreferrer"
+              className="rounded-lg border border-kumo-line px-3 py-2 text-sm font-medium text-kumo-default underline-offset-2 hover:border-kumo-brand hover:text-kumo-brand"
+              aria-label={`Open ${card.title} job details in a new tab`}
             >
-              View posting
+              View job details ↗
             </a>
           )}
         </div>
-        {!recommendedPrompt &&
-          card.recommendation === "recommended" &&
-          !directPrompt && (
-            <p className="text-xs text-kumo-inactive">
-              No verified official application URL is available yet.
-            </p>
-          )}
+        {autoApplyPrompt && !recommendedPrompt && !directPrompt && (
+          <p className="mt-2 text-xs text-kumo-inactive">
+            Auto Apply will first verify this {card.source || "provider"} link
+            and locate a supported official application page. It will not submit
+            without your final approval.
+          </p>
+        )}
       </section>
     </article>
   );
@@ -733,6 +861,9 @@ function Chat({
   onOpenSidebar: () => void;
 }) {
   const [connected, setConnected] = useState(false);
+  const [authSyncError, setAuthSyncError] = useState<string | null>(null);
+  const [isPreparingAction, setIsPreparingAction] = useState(false);
+  const [isReconnecting, setIsReconnecting] = useState(false);
   const [input, setInput] = useState("");
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [isDragging, setIsDragging] = useState(false);
@@ -740,7 +871,21 @@ function Chat({
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const actionPendingRef = useRef(false);
+  const actionReleaseTimerRef = useRef<number | null>(null);
+  const connectedRef = useRef(false);
+  const reconnectPendingRef = useRef(false);
+  const reconnectTimeoutRef = useRef<number | null>(null);
   const accountChatQuery = useMemo(() => ({ chatId }), [chatId]);
+
+  const finishReconnect = useCallback(() => {
+    if (reconnectTimeoutRef.current !== null) {
+      window.clearTimeout(reconnectTimeoutRef.current);
+      reconnectTimeoutRef.current = null;
+    }
+    reconnectPendingRef.current = false;
+    setIsReconnecting(false);
+  }, []);
 
   const agent = useAgent<ChatAgent>({
     agent: "ChatAgent",
@@ -754,8 +899,15 @@ function Chat({
           query: accountChatQuery
         }
       : { name: agentName }),
-    onOpen: useCallback(() => setConnected(true), []),
-    onClose: useCallback(() => setConnected(false), []),
+    onOpen: useCallback(() => {
+      connectedRef.current = true;
+      setConnected(true);
+      finishReconnect();
+    }, [finishReconnect]),
+    onClose: useCallback(() => {
+      connectedRef.current = false;
+      setConnected(false);
+    }, []),
     onError: useCallback(
       (error: Event) => console.error("WebSocket error:", error),
       []
@@ -774,41 +926,184 @@ function Chat({
 
   const isStreaming = status === "streaming" || status === "submitted";
 
+  const recoverConnection = useCallback(async () => {
+    if (reconnectPendingRef.current) return;
+    reconnectPendingRef.current = true;
+    setIsReconnecting(true);
+    try {
+      if (accountChat) {
+        await accountChatsRequest(`/${encodeURIComponent(chatId)}`, {
+          method: "PUT",
+          body: JSON.stringify({ title: "New chat" })
+        });
+      }
+      if (connectedRef.current) {
+        finishReconnect();
+        return;
+      }
+      setAuthSyncError(null);
+      reconnectTimeoutRef.current = window.setTimeout(() => {
+        setAuthSyncError(
+          "The chat connection is taking longer than expected. Try again."
+        );
+        finishReconnect();
+      }, 12_000);
+      agent.reconnect();
+    } catch (error) {
+      setAuthSyncError(
+        error instanceof Error
+          ? error.message
+          : "Unable to reconnect this chat. Please try again."
+      );
+      finishReconnect();
+    }
+  }, [accountChat, agent, chatId, finishReconnect]);
+
+  useEffect(() => {
+    if (!accountChat) return;
+
+    // Keep an unused page-start draft alive while its tab is open. PUT is
+    // idempotent and never turns a draft into visible history by itself.
+    const keepDraftAlive = () => {
+      void accountChatsRequest(`/${encodeURIComponent(chatId)}`, {
+        method: "PUT",
+        body: JSON.stringify({ title: "New chat" })
+      }).catch((error: unknown) => {
+        console.error("Unable to keep account chat active:", error);
+      });
+    };
+    keepDraftAlive();
+    const interval = window.setInterval(keepDraftAlive, 30 * 60 * 1000);
+    return () => window.clearInterval(interval);
+  }, [accountChat, chatId]);
+
+  useEffect(() => {
+    if (!accountChat || connected) return;
+    const timer = window.setTimeout(() => {
+      void recoverConnection();
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [accountChat, connected, recoverConnection]);
+
   const syncAgentAuth = useCallback(async () => {
     try {
       const endpoint = accountChat
         ? `/api/account-chat/auth-sync?chatId=${encodeURIComponent(chatId)}`
         : `/api/agent/auth-sync?name=${encodeURIComponent(agentName)}`;
-      await fetch(endpoint, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({})
-      });
+      const requestSync = () =>
+        fetch(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({})
+        });
+      let response = await requestSync();
+
+      if (!response.ok && accountChat) {
+        // An entry draft may have been cleaned up while this tab was idle.
+        // Recreate the same membership so its Durable Object transcript and
+        // the user's unsent input remain recoverable, then retry once.
+        await accountChatsRequest(`/${encodeURIComponent(chatId)}`, {
+          method: "PUT",
+          body: JSON.stringify({ title: "New chat" })
+        });
+        response = await requestSync();
+      }
+
+      if (!response.ok) {
+        const payload = (await response.json().catch(() => ({}))) as {
+          error?: { message?: string };
+        };
+        throw new Error(
+          payload.error?.message ||
+            "Unable to prepare this chat. Please try again."
+        );
+      }
+      setAuthSyncError(null);
+      return true;
     } catch (error) {
       console.error("Failed to sync agent auth:", error);
+      setAuthSyncError(
+        error instanceof Error
+          ? error.message
+          : "Unable to prepare this chat. Please try again."
+      );
+      return false;
     }
   }, [accountChat, agentName, chatId]);
 
+  const releaseActionLock = useCallback(() => {
+    if (actionReleaseTimerRef.current !== null) {
+      window.clearTimeout(actionReleaseTimerRef.current);
+      actionReleaseTimerRef.current = null;
+    }
+    actionPendingRef.current = false;
+    setIsPreparingAction(false);
+  }, []);
+
+  const runPreparedAction = useCallback(
+    async (action: () => void | Promise<void>) => {
+      if (!connected || isStreaming || actionPendingRef.current) return false;
+      actionPendingRef.current = true;
+      setIsPreparingAction(true);
+      let dispatched = false;
+      try {
+        if (!(await syncAgentAuth())) return false;
+        await action();
+        dispatched = true;
+        // useAgentChat normally enters submitted immediately. The timer is a
+        // bounded fallback for actions that do not change streaming status.
+        actionReleaseTimerRef.current = window.setTimeout(
+          releaseActionLock,
+          750
+        );
+        return true;
+      } finally {
+        if (!dispatched) releaseActionLock();
+      }
+    },
+    [connected, isStreaming, releaseActionLock, syncAgentAuth]
+  );
+
+  useEffect(() => {
+    if (isStreaming) releaseActionLock();
+  }, [isStreaming, releaseActionLock]);
+
+  useEffect(
+    () => () => {
+      if (actionReleaseTimerRef.current !== null) {
+        window.clearTimeout(actionReleaseTimerRef.current);
+      }
+      if (reconnectTimeoutRef.current !== null) {
+        window.clearTimeout(reconnectTimeoutRef.current);
+      }
+      reconnectPendingRef.current = false;
+    },
+    []
+  );
+
+  const isActionBusy = isStreaming || isPreparingAction;
+  const isActionUnavailable = !connected || isActionBusy;
+
   const sendTextPrompt = useCallback(
     async (text: string) => {
-      if (isStreaming) return;
-      await syncAgentAuth();
-      sendMessage({
-        role: "user",
-        parts: [{ type: "text", text }]
+      await runPreparedAction(() => {
+        sendMessage({
+          role: "user",
+          parts: [{ type: "text", text }]
+        });
+        onMessageSent(text);
       });
-      onMessageSent(text);
     },
-    [isStreaming, onMessageSent, sendMessage, syncAgentAuth]
+    [onMessageSent, runPreparedAction, sendMessage]
   );
 
   const respondToApproval = useCallback(
     async (id: string, approved: boolean) => {
-      if (isStreaming) return;
-      await syncAgentAuth();
-      addToolApprovalResponse({ id, approved });
+      await runPreparedAction(() => {
+        addToolApprovalResponse({ id, approved });
+      });
     },
-    [addToolApprovalResponse, isStreaming, syncAgentAuth]
+    [addToolApprovalResponse, runPreparedAction]
   );
 
   useEffect(() => {
@@ -916,39 +1211,34 @@ function Chat({
 
   const send = useCallback(async () => {
     const text = input.trim();
-    if ((!text && attachments.length === 0) || isStreaming) return;
-    setInput("");
+    if (!text && attachments.length === 0) return;
 
-    const parts: Array<
-      | { type: "text"; text: string }
-      | { type: "file"; mediaType: string; url: string }
-    > = [];
-    if (text) parts.push({ type: "text", text });
+    await runPreparedAction(async () => {
+      setInput("");
 
-    for (const att of attachments) {
-      const dataUri = await fileToDataUri(att.file);
-      parts.push({ type: "file", mediaType: att.mediaType, url: dataUri });
-    }
+      const parts: Array<
+        | { type: "text"; text: string }
+        | { type: "file"; mediaType: string; url: string }
+      > = [];
+      if (text) parts.push({ type: "text", text });
 
-    for (const att of attachments) URL.revokeObjectURL(att.preview);
-    setAttachments([]);
+      for (const att of attachments) {
+        const dataUri = await fileToDataUri(att.file);
+        parts.push({ type: "file", mediaType: att.mediaType, url: dataUri });
+      }
 
-    await syncAgentAuth();
-    sendMessage({ role: "user", parts });
-    onMessageSent(text);
-    if (textareaRef.current) textareaRef.current.style.height = "auto";
-  }, [
-    input,
-    attachments,
-    isStreaming,
-    sendMessage,
-    onMessageSent,
-    syncAgentAuth
-  ]);
+      for (const att of attachments) URL.revokeObjectURL(att.preview);
+      setAttachments([]);
+
+      sendMessage({ role: "user", parts });
+      onMessageSent(text);
+      if (textareaRef.current) textareaRef.current.style.height = "auto";
+    });
+  }, [input, attachments, onMessageSent, runPreparedAction, sendMessage]);
 
   return (
     <div
-      className="flex flex-col h-screen bg-kumo-elevated relative min-w-0 flex-1"
+      className="app-chat-surface flex flex-col h-screen bg-kumo-elevated relative min-w-0 flex-1"
       onDragEnter={handleDragEnter}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
@@ -976,7 +1266,7 @@ function Chat({
       )}
 
       {/* Header */}
-      <header className="px-3 py-3 sm:px-5 sm:py-4 bg-kumo-base border-b border-kumo-line">
+      <header className="app-chat-header px-3 py-3 sm:px-5 sm:py-4 bg-kumo-base border-b border-kumo-line">
         <div className="max-w-3xl mx-auto flex items-center justify-between gap-2 min-w-0">
           <div className="flex items-center gap-2 sm:gap-3 min-w-0">
             <Button
@@ -996,16 +1286,31 @@ function Chat({
             </Badge>
           </div>
           <div className="flex items-center gap-1.5 sm:gap-3 shrink-0">
-            <div className="hidden sm:flex items-center gap-1.5">
+            <output className="flex items-center gap-1.5" aria-live="polite">
               <CircleIcon
                 size={8}
                 weight="fill"
                 className={connected ? "text-kumo-success" : "text-kumo-danger"}
               />
               <Text size="xs" variant="secondary">
-                {connected ? "Connected" : "Disconnected"}
+                {connected
+                  ? "Connected"
+                  : isReconnecting
+                    ? "Reconnecting..."
+                    : "Disconnected"}
               </Text>
-            </div>
+            </output>
+            {!connected && (
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                disabled={isReconnecting}
+                onClick={() => void recoverConnection()}
+              >
+                Retry
+              </Button>
+            )}
             <ThemeToggle />
             <Button
               variant="secondary"
@@ -1046,7 +1351,7 @@ function Chat({
                       key={prompt}
                       variant="outline"
                       size="sm"
-                      disabled={isStreaming}
+                      disabled={isActionUnavailable}
                       onClick={() => sendTextPrompt(prompt)}
                     >
                       {prompt}
@@ -1068,7 +1373,7 @@ function Chat({
                   <ToolPartView
                     key={part.toolCallId}
                     part={part}
-                    disabled={isStreaming}
+                    disabled={isActionUnavailable}
                     onApproval={respondToApproval}
                     onPrompt={sendTextPrompt}
                   />
@@ -1137,7 +1442,7 @@ function Chat({
       </div>
 
       {/* Input */}
-      <div className="border-t border-kumo-line bg-kumo-base">
+      <div className="app-chat-composer-shell border-t border-kumo-line bg-kumo-base">
         <form
           onSubmit={(e) => {
             e.preventDefault();
@@ -1145,12 +1450,13 @@ function Chat({
           }}
           className="max-w-3xl mx-auto px-3 sm:px-5 py-4"
         >
-          {error && (
+          {(authSyncError || error) && (
             <div
               role="alert"
               className="mb-3 rounded-lg border border-kumo-danger/30 bg-kumo-danger/10 px-3 py-2 text-sm text-kumo-default"
             >
-              {error.message ||
+              {authSyncError ||
+                error?.message ||
                 "The assistant could not complete this request. Please try again."}
             </div>
           )}
@@ -1192,7 +1498,7 @@ function Chat({
             </div>
           )}
 
-          <div className="flex items-end gap-3 rounded-xl border border-kumo-line bg-kumo-base p-3 shadow-sm focus-within:ring-2 focus-within:ring-kumo-ring focus-within:border-transparent transition-shadow">
+          <div className="app-chat-composer flex items-end gap-3 rounded-xl border border-kumo-line bg-kumo-base p-3 shadow-sm focus-within:ring-2 focus-within:ring-kumo-ring focus-within:border-transparent transition-shadow">
             <Button
               type="button"
               variant="ghost"
@@ -1200,7 +1506,7 @@ function Chat({
               aria-label="Attach images"
               icon={<PaperclipIcon size={18} />}
               onClick={() => fileInputRef.current?.click()}
-              disabled={!connected || isStreaming}
+              disabled={isActionUnavailable}
               className="mb-0.5"
             />
             <InputArea
@@ -1224,7 +1530,7 @@ function Chat({
                   ? "Add a message or send images..."
                   : "Ask for jobs by role and location..."
               }
-              disabled={!connected || isStreaming}
+              disabled={isActionUnavailable}
               rows={1}
               className="flex-1 ring-0! focus:ring-0! shadow-none! bg-transparent! outline-none! resize-none max-h-40"
             />
@@ -1245,7 +1551,8 @@ function Chat({
                 shape="square"
                 aria-label="Send message"
                 disabled={
-                  (!input.trim() && attachments.length === 0) || !connected
+                  (!input.trim() && attachments.length === 0) ||
+                  isActionUnavailable
                 }
                 icon={<PaperPlaneRightIcon size={18} />}
                 className="mb-0.5"
@@ -1280,10 +1587,10 @@ type SidebarContentProps = {
   linkedInStatus: LinkedInStatus;
   connectLinkedIn: () => void;
   uploadResume: (file: File) => Promise<void>;
-  resumeStatus: string;
+  resumeStatus: ResumeUploadStatus;
 };
 
-function SidebarContent({
+export function SidebarContent({
   reviews,
   activeChatId,
   gmailStatus,
@@ -1308,111 +1615,177 @@ function SidebarContent({
   resumeStatus
 }: SidebarContentProps) {
   const resumeInputRef = useRef<HTMLInputElement>(null);
+  const sidebarId = useId();
+  const historyHeadingId = `${sidebarId}-chat-history`;
+  const setupHeadingId = `${sidebarId}-workspace-setup`;
+  const accountSyncLabel =
+    accountSyncState === "syncing"
+      ? "Syncing workspace..."
+      : accountSyncState === "synced"
+        ? "Synced across devices"
+        : accountSyncState === "error"
+          ? "Sync needs attention"
+          : "Ready to sync";
+  const resumeStatusIsError = resumeStatus.state === "error";
+  const resumeStatusIsLoading = resumeStatus.state === "loading";
+  const resumeStatusIsSuccess = resumeStatus.state === "success";
+
   return (
-    <>
-      <div className="p-4 border-b border-kumo-line">
-        <Button
-          variant="primary"
-          icon={<PlusIcon size={16} />}
+    <div className="career-sidebar">
+      <div className="career-sidebar-brand">
+        <span className="career-sidebar-brand-mark" aria-hidden="true">
+          <SparkleIcon size={17} weight="fill" />
+        </span>
+        <span className="career-sidebar-brand-copy">
+          <strong>AitherPath</strong>
+          <small>Career workspace</small>
+        </span>
+      </div>
+
+      <section
+        className="sidebar-history-section"
+        aria-labelledby={historyHeadingId}
+      >
+        <div className="sidebar-section-heading">
+          <div>
+            <span className="app-section-label">
+              <span aria-hidden="true" />
+              Chat history
+            </span>
+            <h2 id={historyHeadingId}>Conversations</h2>
+          </div>
+          <span
+            className="sidebar-count"
+            aria-label={`${reviews.length} chats`}
+          >
+            {reviews.length}
+          </span>
+        </div>
+
+        <button
+          type="button"
           onClick={createNewChat}
-          className="w-full justify-center"
+          className="sidebar-new-chat"
         >
+          <PlusIcon size={17} weight="bold" />
           New chat
-        </Button>
-      </div>
+          <ArrowRightIcon size={16} />
+        </button>
 
-      <div className="flex-1 overflow-y-auto p-3 space-y-1">
-        {reviews.map((review) => {
-          const isActive = review.id === activeChatId;
-          const isEditing = review.id === editingChatId;
+        <nav className="sidebar-history-list" aria-label="Chat history">
+          {reviews.map((review) => {
+            const isActive = review.id === activeChatId;
+            const isEditing = review.id === editingChatId;
 
-          return (
-            <div
-              key={review.id}
-              className={`group flex items-center gap-1 rounded-lg border px-2 py-2 transition-colors ${
-                isActive
-                  ? "border-kumo-brand bg-kumo-control"
-                  : "border-transparent hover:bg-kumo-control"
-              }`}
-            >
-              {isEditing ? (
-                <input
-                  ref={editInputRef}
-                  value={editingTitle}
-                  onChange={(event) => setEditingTitle(event.target.value)}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter") saveEditingReview();
-                    if (event.key === "Escape") cancelEditingReview();
-                  }}
-                  aria-label="Edit chat name"
-                  className="min-w-0 flex-1 rounded-md border border-kumo-line bg-kumo-base px-2 py-1 text-sm font-medium text-kumo-default outline-none focus:border-kumo-brand"
-                />
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => selectChat(review.id)}
-                  className="min-w-0 flex-1 text-left"
-                >
-                  <span className="block truncate text-sm font-medium text-kumo-default">
-                    {review.title}
-                  </span>
-                  <span className="block text-xs text-kumo-subtle mt-0.5">
-                    {new Date(review.updatedAt).toLocaleDateString()}
-                  </span>
-                </button>
-              )}
-
-              <div className="flex shrink-0 items-center gap-0.5 opacity-100 md:opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+            return (
+              <div
+                key={review.id}
+                className={`sidebar-history-item group ${isActive ? "is-active" : ""}`}
+              >
                 {isEditing ? (
-                  <>
-                    <button
-                      type="button"
-                      onClick={saveEditingReview}
-                      className="rounded-md p-1 text-kumo-subtle hover:bg-kumo-base hover:text-kumo-default"
-                      aria-label="Save chat name"
-                      title="Save"
-                    >
-                      <CheckIcon size={14} />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={cancelEditingReview}
-                      className="rounded-md p-1 text-kumo-subtle hover:bg-kumo-base hover:text-kumo-default"
-                      aria-label="Cancel editing"
-                      title="Cancel"
-                    >
-                      <XIcon size={14} />
-                    </button>
-                  </>
+                  <input
+                    ref={editInputRef}
+                    value={editingTitle}
+                    onChange={(event) => setEditingTitle(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") saveEditingReview();
+                      if (event.key === "Escape") cancelEditingReview();
+                    }}
+                    aria-label="Edit chat name"
+                    className="sidebar-history-edit"
+                  />
                 ) : (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => startEditingReview(review)}
-                      className="rounded-md p-1 text-kumo-subtle hover:bg-kumo-base hover:text-kumo-default"
-                      aria-label={`Rename ${review.title}`}
-                      title="Rename"
-                    >
-                      <PencilSimpleIcon size={14} />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => deleteReview(review.id)}
-                      className="rounded-md p-1 text-kumo-subtle hover:bg-kumo-base hover:text-kumo-danger"
-                      aria-label={`Delete ${review.title}`}
-                      title="Delete"
-                    >
-                      <TrashIcon size={14} />
-                    </button>
-                  </>
+                  <button
+                    type="button"
+                    onClick={() => selectChat(review.id)}
+                    className="sidebar-history-select"
+                  >
+                    <span className="sidebar-history-icon" aria-hidden="true">
+                      <ChatCircleDotsIcon
+                        size={17}
+                        weight={isActive ? "fill" : "regular"}
+                      />
+                    </span>
+                    <span className="sidebar-history-copy">
+                      <strong>{review.title}</strong>
+                      <small>
+                        {new Date(review.updatedAt).toLocaleDateString(
+                          undefined,
+                          {
+                            month: "short",
+                            day: "numeric"
+                          }
+                        )}
+                      </small>
+                    </span>
+                  </button>
                 )}
-              </div>
-            </div>
-          );
-        })}
-      </div>
 
-      <div className="p-3 border-t border-kumo-line">
+                <div className="sidebar-history-actions">
+                  {isEditing ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={saveEditingReview}
+                        aria-label="Save chat name"
+                        title="Save"
+                      >
+                        <CheckIcon size={14} />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={cancelEditingReview}
+                        aria-label="Cancel editing"
+                        title="Cancel"
+                      >
+                        <XIcon size={14} />
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => startEditingReview(review)}
+                        aria-label={`Rename ${review.title}`}
+                        title="Rename"
+                      >
+                        <PencilSimpleIcon size={14} />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => deleteReview(review.id)}
+                        aria-label={`Delete ${review.title}`}
+                        title="Delete"
+                      >
+                        <TrashIcon size={14} />
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </nav>
+      </section>
+
+      <section
+        className="sidebar-setup-section"
+        aria-labelledby={setupHeadingId}
+      >
+        <div className="sidebar-section-heading sidebar-setup-heading">
+          <div>
+            <span className="app-section-label">
+              <span aria-hidden="true" />
+              Workspace setup
+            </span>
+            <h2 id={setupHeadingId}>Career profile</h2>
+          </div>
+        </div>
+        <p className="sidebar-setup-intro">
+          Connect your context once, then let the assistant use it where it
+          helps.
+        </p>
+
         <input
           ref={resumeInputRef}
           type="file"
@@ -1425,98 +1798,191 @@ function SidebarContent({
             if (file) void uploadResume(file);
           }}
         />
-        <Button
-          variant="secondary"
-          onClick={() => resumeInputRef.current?.click()}
-          className="w-full justify-center mb-3"
-        >
-          Upload resume PDF
-        </Button>
-        {resumeStatus && (
-          <div className="mb-3">
-            <Text size="xs" variant="secondary">
-              {resumeStatus}
-            </Text>
-          </div>
-        )}
-        <Button
-          variant="secondary"
-          onClick={connectLinkedIn}
-          disabled={linkedInStatus.connecting}
-          className="w-full justify-center mb-3"
-        >
-          {linkedInStatus.connecting
-            ? "Opening LinkedIn..."
-            : linkedInStatus.authenticated
-              ? "LinkedIn connected"
-              : "Connect LinkedIn"}
-        </Button>
-        {linkedInStatus.error && (
-          <div className="mb-3">
-            <Text size="xs" variant="secondary">
-              {linkedInStatus.error}
-            </Text>
-          </div>
-        )}
-        <Button
-          variant="secondary"
-          onClick={loginWithGoogle}
-          className="w-full justify-center mb-3"
-        >
-          {gmailStatus.connected ? "Switch account" : "Log in"}
-        </Button>
-        {gmailStatus.connected && (
-          <Button
-            variant="ghost"
-            onClick={disconnectGmail}
-            className="w-full justify-center mb-3"
+
+        <div className="sidebar-setup-actions">
+          <button
+            type="button"
+            className={`sidebar-setup-action ${!gmailStatus.connected ? "is-primary" : ""}`}
+            onClick={loginWithGoogle}
+            aria-label={
+              gmailStatus.connected
+                ? "Switch Google account"
+                : "Log in with Google"
+            }
           >
-            Log out
-          </Button>
-        )}
-        <div className="space-y-1">
-          {gmailStatus.connected ? (
-            <>
-              <Text size="xs" variant="secondary">
-                Google account: {gmailStatus.email || "Connected"}
-              </Text>
-              <Text size="xs" variant="secondary">
-                Account chats:{" "}
-                {accountSyncState === "syncing"
-                  ? "Syncing..."
-                  : accountSyncState === "synced"
-                    ? "Synced across devices"
-                    : accountSyncState === "error"
-                      ? "Sync needs attention"
-                      : "Waiting to sync"}
-              </Text>
-              {accountSyncError && (
-                <Text size="xs" variant="secondary">
-                  {accountSyncError}
-                </Text>
-              )}
-            </>
-          ) : (
-            <>
-              <Text size="xs" variant="secondary">
-                Anonymous session: {userId.slice(-8)}
-              </Text>
-              <Text size="xs" variant="secondary">
-                Chats are stored only in this browser.
-              </Text>
-            </>
-          )}
+            <span className="sidebar-setup-icon is-google" aria-hidden="true">
+              <GoogleLogoIcon size={19} weight="bold" />
+            </span>
+            <span className="sidebar-setup-copy">
+              <strong>
+                {gmailStatus.connected
+                  ? "Google account"
+                  : "Log in with Google"}
+              </strong>
+              <small>
+                {gmailStatus.connected
+                  ? gmailStatus.email || "Connected"
+                  : "Sync chats, resume, and preferences"}
+              </small>
+            </span>
+            <ArrowRightIcon size={16} className="sidebar-setup-arrow" />
+          </button>
+
+          <button
+            type="button"
+            className="sidebar-setup-action"
+            onClick={() => resumeInputRef.current?.click()}
+            disabled={!gmailStatus.connected}
+          >
+            <span className="sidebar-setup-icon is-resume" aria-hidden="true">
+              <UploadSimpleIcon size={19} weight="bold" />
+            </span>
+            <span className="sidebar-setup-copy">
+              <strong>
+                {resumeStatusIsLoading
+                  ? "Processing resume"
+                  : resumeStatusIsSuccess
+                    ? "Resume ready"
+                    : "Upload resume"}
+              </strong>
+              <small>
+                {resumeStatus.message ||
+                  (gmailStatus.connected
+                    ? "PDF · Personalize applications"
+                    : "Log in first to save your PDF")}
+              </small>
+            </span>
+            {resumeStatusIsSuccess ? (
+              <CheckCircleIcon
+                size={17}
+                weight="fill"
+                className="sidebar-action-success"
+              />
+            ) : resumeStatusIsLoading ? (
+              <CircleIcon
+                size={17}
+                weight="duotone"
+                className="sidebar-action-loading"
+              />
+            ) : (
+              <ArrowRightIcon size={16} className="sidebar-setup-arrow" />
+            )}
+          </button>
+
+          <button
+            type="button"
+            className="sidebar-setup-action"
+            onClick={connectLinkedIn}
+            disabled={linkedInStatus.connecting}
+            aria-label={
+              linkedInStatus.authenticated
+                ? "Reconnect LinkedIn"
+                : "Connect LinkedIn"
+            }
+          >
+            <span className="sidebar-setup-icon is-linkedin" aria-hidden="true">
+              <LinkedinLogoIcon size={19} weight="fill" />
+            </span>
+            <span className="sidebar-setup-copy">
+              <strong>
+                {linkedInStatus.connecting
+                  ? "Opening LinkedIn..."
+                  : linkedInStatus.authenticated
+                    ? "LinkedIn connected"
+                    : "Connect LinkedIn"}
+              </strong>
+              <small>
+                {linkedInStatus.error ||
+                  (linkedInStatus.authenticated
+                    ? "Profile and job context available"
+                    : "Add professional and job context")}
+              </small>
+            </span>
+            {linkedInStatus.authenticated ? (
+              <CheckCircleIcon
+                size={17}
+                weight="fill"
+                className="sidebar-action-success"
+              />
+            ) : (
+              <ArrowRightIcon size={16} className="sidebar-setup-arrow" />
+            )}
+          </button>
         </div>
-      </div>
-    </>
+
+        <div className="sidebar-account-summary">
+          <span className="sidebar-account-avatar" aria-hidden="true">
+            {gmailStatus.connected ? (
+              <GoogleLogoIcon size={17} weight="bold" />
+            ) : (
+              <SparkleIcon size={16} weight="fill" />
+            )}
+          </span>
+          <span className="sidebar-account-copy">
+            <strong>
+              {gmailStatus.connected
+                ? "Connected workspace"
+                : "Local workspace"}
+            </strong>
+            <small>
+              {gmailStatus.connected
+                ? accountSyncLabel
+                : `Browser session · ${userId.slice(-8)}`}
+            </small>
+          </span>
+          <span
+            className={`sidebar-account-dot ${gmailStatus.connected ? "is-connected" : ""}`}
+            aria-hidden="true"
+          />
+        </div>
+
+        {(resumeStatus.message || linkedInStatus.error || accountSyncError) && (
+          <div
+            className={`sidebar-inline-status ${
+              resumeStatusIsError || linkedInStatus.error || accountSyncError
+                ? "is-error"
+                : ""
+            }`}
+            role={
+              resumeStatusIsError || linkedInStatus.error || accountSyncError
+                ? "alert"
+                : "status"
+            }
+            aria-live="polite"
+          >
+            {accountSyncError || linkedInStatus.error || resumeStatus.message}
+          </div>
+        )}
+
+        {gmailStatus.connected && (
+          <button
+            type="button"
+            onClick={disconnectGmail}
+            className="sidebar-logout-action"
+          >
+            <SignOutIcon size={15} />
+            Log out
+          </button>
+        )}
+      </section>
+    </div>
   );
 }
 
 export default function App() {
   const [entryMode, setEntryMode] = useState<"welcome" | "chat">("welcome");
   const [userId] = useState(getOrCreateUserId);
-  const [reviews, setReviews] = useState(() => loadChatReviews(userId));
-  const [activeChatId, setActiveChatId] = useState(() => reviews[0].id);
+  const [initialBrowserSession] = useState(() =>
+    beginFreshBrowserChatSession(
+      loadChatReviews(userId),
+      createEmptyReview,
+      CHAT_REVIEW_LIMIT
+    )
+  );
+  const [reviews, setReviews] = useState(initialBrowserSession.reviews);
+  const [activeChatId, setActiveChatId] = useState(
+    initialBrowserSession.activeChatId
+  );
   const [chatDirectoryReady, setChatDirectoryReady] = useState(true);
   const [accountChatsLoaded, setAccountChatsLoaded] = useState(false);
   const [chatDirectoryError, setChatDirectoryError] = useState<string | null>(
@@ -1530,7 +1996,10 @@ export default function App() {
     authenticated: false,
     connecting: false
   });
-  const [resumeStatus, setResumeStatus] = useState("");
+  const [resumeStatus, setResumeStatus] = useState<ResumeUploadStatus>({
+    state: "idle",
+    message: ""
+  });
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [editingChatId, setEditingChatId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState("");
@@ -1541,6 +2010,12 @@ export default function App() {
   const authGenerationRef = useRef(0);
   const authRequestAbortRef = useRef<AbortController | null>(null);
   const accountChatsAbortRef = useRef<AbortController | null>(null);
+  // A document-scoped ID gives every reload or new tab its own chat. Keeping it
+  // in a ref (rather than storage) also makes status retries idempotent without
+  // causing two tabs to share the same active conversation.
+  const anonymousEntryReviewRef = useRef(initialBrowserSession.reviews[0]);
+  const accountEntryChatIdRef = useRef(initialBrowserSession.activeChatId);
+  const accountEntryChatCreatedRef = useRef(false);
 
   const linkedInStatusUrl = `/api/linkedin/connect/status?name=${encodeURIComponent(userId)}`;
 
@@ -1648,7 +2123,11 @@ export default function App() {
   }, [entryMode, refreshLinkedInStatus]);
 
   useEffect(() => {
-    if (!gmailStatus.connected) saveChatReviews(userId, reviews);
+    if (!gmailStatus.connected) {
+      void saveChatReviews(userId, reviews).catch((error: unknown) => {
+        console.error("Unable to save chat history:", error);
+      });
+    }
   }, [gmailStatus.connected, userId, reviews]);
 
   const invalidateAuthRequests = useCallback(() => {
@@ -1661,9 +2140,13 @@ export default function App() {
   }, []);
 
   const restoreAnonymousChats = useCallback(() => {
-    const anonymousReviews = loadChatReviews(userId);
-    setReviews(anonymousReviews);
-    setActiveChatId(anonymousReviews[0].id);
+    const anonymousSession = beginFreshBrowserChatSession(
+      loadChatReviews(userId),
+      () => anonymousEntryReviewRef.current,
+      CHAT_REVIEW_LIMIT
+    );
+    setReviews(anonymousSession.reviews);
+    setActiveChatId(anonymousSession.activeChatId);
     setChatDirectoryReady(true);
     setAccountChatsLoaded(false);
     setChatDirectoryError(null);
@@ -1685,19 +2168,45 @@ export default function App() {
     }
 
     try {
-      const data = await accountChatsRequest("", {
-        signal: controller.signal
-      });
+      const startsEntryChat = !accountEntryChatCreatedRef.current;
+      const entryChatId = accountEntryChatIdRef.current;
+      const data = await accountChatsRequest(
+        startsEntryChat ? `/${encodeURIComponent(entryChatId)}` : "",
+        {
+          method: startsEntryChat ? "PUT" : "GET",
+          ...(startsEntryChat
+            ? { body: JSON.stringify({ title: "New chat" }) }
+            : {}),
+          signal: controller.signal
+        }
+      );
+      if (startsEntryChat) {
+        if (data.review?.id !== entryChatId) {
+          throw new Error("Unable to initialize a fresh account chat.");
+        }
+        accountEntryChatCreatedRef.current = true;
+      }
       if (!isCurrent()) return false;
-      const accountReviews = data.reviews || [];
+      const freshEntryReview = startsEntryChat ? data.review : undefined;
+      const accountSession = freshEntryReview
+        ? activateFreshAccountChat(data.reviews || [], freshEntryReview)
+        : null;
+      const accountReviews =
+        accountSession?.reviews ||
+        visibleAccountChatReviews(
+          data.reviews || [],
+          accountEntryChatIdRef.current
+        );
       if (accountReviews.length === 0) {
         throw new Error("The account chat directory is empty.");
       }
       setReviews(accountReviews);
       setActiveChatId((current) =>
-        accountReviews.some((review) => review.id === current)
-          ? current
-          : accountReviews[0].id
+        accountSession
+          ? accountSession.activeChatId
+          : accountReviews.some((review) => review.id === current)
+            ? current
+            : accountReviews[0].id
       );
       setAccountChatsLoaded(true);
       return true;
@@ -1868,7 +2377,7 @@ export default function App() {
     // Keep the complete anonymous directory in browser storage. In particular,
     // do not erase its default empty row merely because that row is excluded
     // from the server migration manifest.
-    saveChatReviews(userId, localReviews);
+    await saveChatReviews(userId, localReviews);
     const migrationPayload = getLegacyChatMigrationPayload(
       userId,
       localReviews
@@ -1947,14 +2456,23 @@ export default function App() {
   const uploadResume = useCallback(
     async (file: File) => {
       if (!gmailStatus.connected) {
-        setResumeStatus("Log in with Google before uploading a resume.");
+        setResumeStatus({
+          state: "error",
+          message: "Log in with Google before uploading a resume."
+        });
         return;
       }
       if (file.type !== "application/pdf") {
-        setResumeStatus("Please select a PDF resume.");
+        setResumeStatus({
+          state: "error",
+          message: "Please select a PDF resume."
+        });
         return;
       }
-      setResumeStatus("Extracting and indexing your resume...");
+      setResumeStatus({
+        state: "loading",
+        message: "Extracting and indexing your resume..."
+      });
       try {
         const dataUri = await fileToDataUri(file);
         const response = await fetch("/api/resume/parse", {
@@ -1973,11 +2491,16 @@ export default function App() {
         if (!response.ok || !payload.data?.profile) {
           throw new Error(payload.error?.message || "Resume parsing failed.");
         }
-        setResumeStatus("Resume saved and indexed for job matching.");
+        setResumeStatus({
+          state: "success",
+          message: "Resume saved and indexed for job matching."
+        });
       } catch (error) {
-        setResumeStatus(
-          error instanceof Error ? error.message : "Resume parsing failed."
-        );
+        setResumeStatus({
+          state: "error",
+          message:
+            error instanceof Error ? error.message : "Resume parsing failed."
+        });
       }
     },
     [gmailStatus.connected]
@@ -2079,9 +2602,25 @@ export default function App() {
             `/${encodeURIComponent(reviewId)}`,
             { method: "DELETE" }
           );
-          const remaining = data.reviews || [];
+          let remaining = visibleAccountChatReviews(
+            data.reviews || [],
+            accountEntryChatIdRef.current
+          );
           if (remaining.length === 0) {
-            throw new Error("Unable to update the account chat directory.");
+            const replacementData = await accountChatsRequest("", {
+              method: "POST",
+              body: JSON.stringify({ title: "New chat" })
+            });
+            if (!replacementData.review) {
+              throw new Error("Unable to update the account chat directory.");
+            }
+            remaining = [
+              replacementData.review,
+              ...visibleAccountChatReviews(
+                replacementData.reviews || [],
+                accountEntryChatIdRef.current
+              ).filter((review) => review.id !== replacementData.review!.id)
+            ];
           }
           setReviews(remaining);
           setActiveChatId((current) =>
@@ -2102,6 +2641,7 @@ export default function App() {
         return;
       }
 
+      await deleteStoredChatReview(userId, reviewId);
       setReviews((current) => {
         const remaining = current.filter((review) => review.id !== reviewId);
 
@@ -2122,7 +2662,13 @@ export default function App() {
         cancelEditingReview();
       }
     },
-    [activeChatId, cancelEditingReview, editingChatId, gmailStatus.connected]
+    [
+      activeChatId,
+      cancelEditingReview,
+      editingChatId,
+      gmailStatus.connected,
+      userId
+    ]
   );
 
   const updateActiveReview = useCallback(
@@ -2137,9 +2683,12 @@ export default function App() {
 
       setReviews((current) => {
         const updated = {
+          ...existing,
           id: activeChatId,
           title,
-          updatedAt: now
+          createdAt: existing?.createdAt ?? now,
+          updatedAt: now,
+          isDraft: false
         };
 
         const next = [
@@ -2226,7 +2775,7 @@ export default function App() {
         </div>
       }
     >
-      <div className="flex h-screen w-full overflow-hidden bg-kumo-elevated">
+      <div className="app-workspace flex h-screen w-full overflow-hidden bg-kumo-elevated">
         {mobileSidebarOpen && (
           <div className="fixed inset-0 z-50 md:hidden">
             <button
@@ -2235,11 +2784,17 @@ export default function App() {
               aria-label="Close chat sidebar"
               onClick={() => setMobileSidebarOpen(false)}
             />
-            <aside className="relative flex h-full w-[82vw] max-w-80 flex-col border-r border-kumo-line bg-kumo-base shadow-xl">
-              <div className="flex items-center justify-between border-b border-kumo-line px-4 py-3">
-                <Text bold as="span">
-                  Chats
-                </Text>
+            <aside className="mobile-career-drawer relative flex h-full w-[88vw] max-w-80 flex-col border-r border-kumo-line bg-kumo-base shadow-xl">
+              <div className="mobile-career-header flex items-center justify-between border-b border-kumo-line px-4 py-3">
+                <span className="mobile-career-title">
+                  <span aria-hidden="true">
+                    <SparkleIcon size={15} weight="fill" />
+                  </span>
+                  <span>
+                    <strong>AitherPath</strong>
+                    <small>Career workspace</small>
+                  </span>
+                </span>
                 <Button
                   variant="ghost"
                   shape="square"
@@ -2276,7 +2831,7 @@ export default function App() {
           </div>
         )}
 
-        <aside className="hidden md:flex w-72 shrink-0 flex-col border-r border-kumo-line bg-kumo-base">
+        <aside className="desktop-career-sidebar hidden md:flex w-80 shrink-0 flex-col border-r border-kumo-line bg-kumo-base">
           <SidebarContent
             reviews={reviews}
             activeChatId={activeChatId}

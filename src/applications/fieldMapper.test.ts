@@ -25,6 +25,73 @@ describe("application field mapper", () => {
     expect(
       deterministicFieldMapping(field({ type: "email" }))?.canonicalKey
     ).toBe("contact.email");
+    expect(
+      deterministicFieldMapping(
+        field({ autocomplete: "section-contact shipping address-line1" })
+      )?.canonicalKey
+    ).toBe("contact.address");
+    expect(
+      deterministicFieldMapping(
+        field({ autocomplete: "section-contact address-line2" })
+      )?.canonicalKey
+    ).toBe("contact.addressLine2");
+    expect(
+      deterministicFieldMapping(field({ autocomplete: "billing country" }))
+        ?.canonicalKey
+    ).toBe("contact.country");
+  });
+
+  it("maps address controls from their own identity without prose false positives", () => {
+    expect(
+      deterministicFieldMapping(field({ label: "Address" }))?.canonicalKey
+    ).toBe("contact.address");
+    expect(
+      deterministicFieldMapping(field({ label: "State / Province" }))
+        ?.canonicalKey
+    ).toBe("contact.region");
+    expect(
+      deterministicFieldMapping(field({ name: "postal_code" }))?.canonicalKey
+    ).toBe("contact.postalCode");
+    expect(
+      deterministicFieldMapping(field({ label: "Location" }))?.canonicalKey
+    ).toBe("contact.location");
+    expect(
+      deterministicFieldMapping(
+        field({
+          label: "Why this role?",
+          questionText: "Please state why this office location interests you."
+        })
+      )?.canonicalKey
+    ).not.toBe("contact.region");
+    expect(
+      deterministicFieldMapping(field({ label: "Preferred office location" }))
+        ?.canonicalKey
+    ).not.toBe("contact.location");
+    expect(
+      deterministicFieldMapping(field({ label: "Preferred city" }))
+        ?.canonicalKey
+    ).not.toBe("contact.city");
+    expect(
+      deterministicFieldMapping(
+        field({ label: "Location", sectionHeading: "Preferred office" })
+      )?.canonicalKey
+    ).not.toBe("contact.location");
+    expect(
+      deterministicFieldMapping(
+        field({
+          label: "Location",
+          questionText: "Which office would you like to work from?"
+        })
+      )?.canonicalKey
+    ).not.toBe("contact.location");
+    expect(
+      deterministicFieldMapping(
+        field({ label: "Location", sectionHeading: "Office" })
+      )?.canonicalKey
+    ).not.toBe("contact.location");
+    expect(
+      deterministicFieldMapping(field({ label: "Business Unit" }))?.canonicalKey
+    ).not.toBe("contact.addressLine2");
   });
 
   it("maps exact Lever language labels from the shared question prompt", async () => {

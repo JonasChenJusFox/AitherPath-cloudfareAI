@@ -13,21 +13,18 @@ type Rule = {
 
 const RULES: Rule[] = [
   { key: "contact.email", pattern: /(^|\b)(e-?mail)(\b|$)/i },
-  { key: "contact.phone", pattern: /phone|mobile|telephone/i },
+  { key: "contact.phone", pattern: /\b(?:phone|telephone)\b|mobile\s+number/i },
   { key: "identity.firstName", pattern: /first\s*name|given[-_ ]?name/i },
   {
     key: "identity.lastName",
     pattern: /last\s*name|family[-_ ]?name|surname/i
   },
   { key: "identity.fullName", pattern: /full\s*name|your\s*name/i },
-  { key: "contact.address", pattern: /street|address[-_ ]?line/i },
-  { key: "contact.city", pattern: /\bcity\b|address[-_ ]?level2/i },
   {
-    key: "contact.region",
-    pattern: /state|province|region|address[-_ ]?level1/i
+    key: "contact.location",
+    pattern:
+      /current\s+(?:city|location)|home\s+location|where\s+(?:are\s+you|you\s+are)\s+(?:currently\s+)?located/i
   },
-  { key: "contact.postalCode", pattern: /postal|zip/i },
-  { key: "contact.location", pattern: /current\s*location|location/i },
   { key: "links.linkedin", pattern: /linkedin/i },
   { key: "links.github", pattern: /github/i },
   { key: "links.portfolio", pattern: /portfolio|personal\s*(site|website)/i },
@@ -126,6 +123,40 @@ const RULES: Rule[] = [
   }
 ];
 
+const CONTACT_IDENTITY_RULES: Rule[] = [
+  {
+    key: "contact.location",
+    pattern: /^location$/i
+  },
+  {
+    key: "contact.addressLine2",
+    pattern:
+      /\b(?:address|street)[-_ ]?(?:line[-_ ]?)?2\b|\baddress2\b|\b(?:apartment|apt|suite)(?:\s+(?:number|no|#))?\b|\bunit\s+(?:number|no|#)\b/i
+  },
+  {
+    key: "contact.address",
+    pattern:
+      /^(?:address|address[-_ ]?1)$|\b(?:street\s+address|mailing\s+address|home\s+address)\b|\b(?:address|street)[-_ ]?(?:line[-_ ]?)?1\b|\baddress1\b/i
+  },
+  {
+    key: "contact.city",
+    pattern: /\bcity\b|\btown\b|address[-_ ]?level[-_ ]?2/i
+  },
+  {
+    key: "contact.region",
+    pattern:
+      /\bstate(?:[-_ ]*(?:\/[-_ ]*)?province)?\b|\bprovince\b|\bregion\b|address[-_ ]?level[-_ ]?1/i
+  },
+  {
+    key: "contact.postalCode",
+    pattern: /\bpostal(?:[-_ ]*code)?\b|\bzip(?:[-_ ]*code)?\b/i
+  },
+  {
+    key: "contact.country",
+    pattern: /\bcountry(?:[-_ ]*of[-_ ]*residence)?\b/i
+  }
+];
+
 function fieldText(field: FormFieldDescriptor) {
   return [
     field.type,
@@ -182,19 +213,33 @@ export function deterministicFieldMapping(
     };
   }
 
-  const exactAutocomplete: Partial<Record<string, CanonicalProfileKey>> = {
+  const autocompleteKeys: Partial<Record<string, CanonicalProfileKey>> = {
     email: "contact.email",
     tel: "contact.phone",
     name: "identity.fullName",
     "given-name": "identity.firstName",
     "family-name": "identity.lastName",
     "street-address": "contact.address",
+    "address-line1": "contact.address",
+    "address-line2": "contact.addressLine2",
     "address-level2": "contact.city",
     "address-level1": "contact.region",
-    "postal-code": "contact.postalCode"
+    "postal-code": "contact.postalCode",
+    country: "contact.country",
+    "country-name": "contact.country"
   };
-  const autocomplete = (field.autocomplete || "").toLowerCase();
-  const autocompleteKey = exactAutocomplete[autocomplete];
+  // HTML autocomplete may prefix the semantic token with a section name and
+  // shipping/billing mode (for example, "section-contact shipping
+  // address-line1"). Resolve the final recognized token instead of requiring
+  // the complete attribute to equal one word.
+  const autocomplete = (field.autocomplete || "").toLowerCase().trim();
+  const autocompleteToken = autocomplete
+    .split(/\s+/)
+    .reverse()
+    .find((token) => autocompleteKeys[token]);
+  const autocompleteKey = autocompleteToken
+    ? autocompleteKeys[autocompleteToken]
+    : undefined;
   if (autocompleteKey) {
     return {
       fieldId: field.fieldId,
@@ -203,7 +248,7 @@ export function deterministicFieldMapping(
       requiresUser: false,
       sensitive: false,
       valueSource: "profile",
-      evidence: [`autocomplete=${autocomplete}`]
+      evidence: [`autocomplete=${autocompleteToken}`]
     };
   }
 
@@ -212,6 +257,52 @@ export function deterministicFieldMapping(
   }
   if (field.type === "tel") {
     return mapping(field, "contact.phone", 0.99, false, "type=tel");
+  }
+
+  // Contact/address mapping must use the control's own stable identity. A
+  // broad section prompt such as "Please state why" or "office location"
+  // must never be mistaken for a state/current-address field.
+  const contactIdentities = [
+    field.label,
+    field.ariaLabel,
+    field.placeholder,
+    field.name,
+    field.id
+  ]
+    .filter(Boolean)
+    .map((value) => String(value).trim())
+    .filter(Boolean);
+  const preferenceOrNarrativeIdentity = contactIdentities.some((identity) =>
+    /\b(?:preferred?|preference|office|work|job|role|relocat(?:e|ion)|why|describe|explain|tell\s+us)\b/i.test(
+      identity
+    )
+  );
+  const preferenceLocationContext = [
+    field.sectionHeading,
+    field.questionText,
+    field.nearbyText
+  ]
+    .filter(Boolean)
+    .some((context) =>
+      /\b(?:preferred?|preference|offices?|sites?|work\s+from|job|role|relocat(?:e|ion)|why|describe|explain|tell\s+us)\b/i.test(
+        String(context)
+      )
+    );
+  const contactMatch = preferenceOrNarrativeIdentity
+    ? undefined
+    : CONTACT_IDENTITY_RULES.find(
+        (rule) =>
+          !(rule.key === "contact.location" && preferenceLocationContext) &&
+          contactIdentities.some((identity) => rule.pattern.test(identity))
+      );
+  if (contactMatch) {
+    return mapping(
+      field,
+      contactMatch.key,
+      0.97,
+      false,
+      `Matched contact identity ${contactMatch.pattern.source}`
+    );
   }
 
   // Repeat metadata disambiguates otherwise generic labels such as "Start
@@ -329,9 +420,11 @@ export const ALLOWED_PROFILE_KEYS: CanonicalProfileKey[] = [
   "contact.phone",
   "contact.location",
   "contact.address",
+  "contact.addressLine2",
   "contact.city",
   "contact.region",
   "contact.postalCode",
+  "contact.country",
   "links.linkedin",
   "links.github",
   "links.portfolio",

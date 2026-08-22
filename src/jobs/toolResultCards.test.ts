@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  autoApplicationPrompt,
   directApplicationPrompt,
   jobEvaluationPrompt,
   parseJobToolResult,
@@ -124,6 +125,55 @@ describe("parseJobToolResult", () => {
     });
   });
 
+  it("does not attach an evaluation to a duplicate-titled provider listing with a different URL", () => {
+    const first = {
+      ...job,
+      link: "https://jooble.org/jdp/first"
+    };
+    const second = {
+      ...job,
+      link: "https://jooble.org/jdp/second"
+    };
+    const parsed = parseJobToolResult("searchJobs", {
+      ok: true,
+      data: {
+        jobs: [first, second],
+        evaluations: [evaluation({ job: first })]
+      }
+    });
+
+    expect(parsed?.cards[0].evaluationId).toBe(
+      "1f2c149a-e4e7-4437-8691-b5fb1c725a37"
+    );
+    expect(parsed?.cards[1]).toMatchObject({
+      evaluationId: undefined,
+      status: "not_evaluated"
+    });
+  });
+
+  it("matches an official provider result after the evaluation canonicalizes its URL", () => {
+    const searchedJob = {
+      ...job,
+      link: "https://jobs.lever.co/example/9f765bc8-0f31-4e11-a72f-02c39d4d9035/apply?source=jooble"
+    };
+    const persistedEvaluation = evaluation({
+      job: {
+        ...job,
+        link: "https://jobs.lever.co/example/9f765bc8-0f31-4e11-a72f-02c39d4d9035"
+      }
+    });
+    const parsed = parseJobToolResult("searchJobs", {
+      ok: true,
+      data: { jobs: [searchedJob], evaluations: [persistedEvaluation] }
+    });
+
+    expect(parsed?.cards[0]).toMatchObject({
+      evaluationId: "1f2c149a-e4e7-4437-8691-b5fb1c725a37",
+      recommendation: "recommended",
+      applyUrl: officialApplyUrl
+    });
+  });
+
   it("does not turn provider redirects into direct application actions", () => {
     const parsed = parseJobToolResult("searchJobs", {
       ok: true,
@@ -141,6 +191,35 @@ describe("parseJobToolResult", () => {
     expect(card?.applyUrl).toBeUndefined();
     expect(directApplicationPrompt(card!)).toBeNull();
     expect(jobEvaluationPrompt(card!)).toContain("jooble.org/jdp/123456");
+    expect(autoApplicationPrompt(card!)).toContain(
+      "Start Auto Apply for this exact jooble job"
+    );
+    expect(autoApplicationPrompt(card!)).toContain(
+      "https://jooble.org/jdp/123456"
+    );
+  });
+
+  it("uses the existing low-latency path when Auto Apply has an official URL", () => {
+    const parsed = parseJobToolResult("searchJobs", {
+      ok: true,
+      data: { jobs: [job] }
+    });
+
+    expect(autoApplicationPrompt(parsed!.cards[0])).toBe(
+      `Apply to ${officialApplyUrl}`
+    );
+  });
+
+  it("does not expose an unsafe provider URL as a clickable job detail", () => {
+    const parsed = parseJobToolResult("searchJobs", {
+      ok: true,
+      data: {
+        jobs: [{ ...job, link: "javascript:alert(1)" }]
+      }
+    });
+
+    expect(parsed?.cards[0].viewUrl).toBeUndefined();
+    expect(autoApplicationPrompt(parsed!.cards[0])).toBeNull();
   });
 
   it("uses tool input to label an unavailable single-job evaluation", () => {

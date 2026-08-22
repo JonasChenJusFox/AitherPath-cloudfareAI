@@ -32,9 +32,11 @@ export type CanonicalProfileKey =
   | "contact.phone"
   | "contact.location"
   | "contact.address"
+  | "contact.addressLine2"
   | "contact.city"
   | "contact.region"
   | "contact.postalCode"
+  | "contact.country"
   | "links.linkedin"
   | "links.github"
   | "links.portfolio"
@@ -73,9 +75,11 @@ export type ApplicantProfile = {
     phone?: string;
     location?: string;
     address?: string;
+    addressLine2?: string;
     city?: string;
     region?: string;
     postalCode?: string;
+    country?: string;
   };
   links: {
     linkedin?: string;
@@ -160,6 +164,10 @@ export type FormFieldDescriptor = {
   required: boolean;
   options?: string[];
   optionDetails?: FormOptionDescriptor[];
+  /** Total live option count before the discovery payload was compacted. */
+  optionCount?: number;
+  /** True when optionDetails is only a bounded preview of the live options. */
+  optionsTruncated?: boolean;
   multiple?: boolean;
   checked?: boolean;
   disabled?: boolean;
@@ -171,6 +179,8 @@ export type FormFieldDescriptor = {
   contentEditable?: boolean;
   selectedValues?: string[];
   sectionHeading?: string;
+  /** Stable identity of a fieldset/ARIA/question container for grouping. */
+  groupId?: string;
   /** Value-free question prompt shared by one or more controls. */
   questionText?: string;
   nearbyText?: string;
@@ -316,6 +326,18 @@ export type ApplicationPageResult = {
   filled: number;
   errors: string[];
   operations?: ApplicationOperation[];
+  /** Value-free performance and decision summary for explainable UI/metrics. */
+  analysis?: {
+    durationMs: number;
+    discoveredControls: number;
+    liveOptions: number;
+    transferredOptions: number;
+    profileResolvedFields: number;
+    generatedResolvedFields: number;
+    reusedResolvedFields: number;
+    skippedUnchangedFields: number;
+    waitingFields: number;
+  };
   nextAction: {
     kind: "next" | "review" | "submit" | "add_repeat" | "none";
     label?: string;

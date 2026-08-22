@@ -2,19 +2,26 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import {
+  ApplicationDashboardView,
+  ApplicationInterruptPanel,
   aiAutoRequestBody,
   answerStateWithField,
-  selectedMultiAnswer,
-  toggleMultiAnswer,
   canApplyAiAutoAnswer,
   canUseAiAuto,
+  dashboardTimelineDetail,
+  dashboardTimelineLabel,
+  formatDashboardDuration,
+  formatDashboardPercent,
   GeneratedAnswerPreviewList,
   isAiAutoButtonDisabled,
   latestWaitingFields,
   nonReusableFieldIdsForAnswers,
   readAiAutoAnswer,
-  retryGuidance
+  retryGuidance,
+  selectedMultiAnswer,
+  toggleMultiAnswer
 } from "./ApplicationInterruptPanel";
+import { buildApplicationDashboard } from "./dashboard";
 
 describe("application retry guidance", () => {
   it("tells users to wait instead of repeatedly consuming Browser Run capacity", () => {
@@ -307,5 +314,116 @@ describe("final approval generated-answer previews", () => {
     expect(markup).not.toContain("<input");
     expect(markup).toContain("2 additional AI-generated answers are not shown");
     expect(markup).toContain("Open Live View to review the complete form");
+  });
+});
+
+describe("application insights dashboard", () => {
+  it("formats bounded, compact metrics", () => {
+    expect(formatDashboardPercent(0.742)).toBe("74%");
+    expect(formatDashboardPercent(12)).toBe("100%");
+    expect(formatDashboardPercent(Number.NaN)).toBe("0%");
+    expect(formatDashboardDuration(undefined)).toBe("—");
+    expect(formatDashboardDuration(20_000)).toBe("<1m");
+    expect(formatDashboardDuration(5_460_000)).toBe("1h 31m");
+  });
+
+  it("renders summary, recent runs, issues, and only fixed timeline labels", () => {
+    const now = Date.UTC(2026, 7, 22, 12, 0, 0);
+    const dashboard = buildApplicationDashboard({
+      now,
+      runs: [
+        {
+          runId: "safe-run",
+          jobTitle: "Platform Engineer",
+          company: "Example Labs",
+          status: "submitted",
+          createdAt: now - 120_000,
+          updatedAt: now,
+          completedAt: now
+        }
+      ],
+      events: [
+        {
+          runId: "safe-run",
+          eventType: "page:observed",
+          createdAt: now - 60_000,
+          payload: {
+            url: "https://secret.example/application?token=LEAK-ME-URL",
+            question: "LEAK-ME-QUESTION",
+            answer: "LEAK-ME-ANSWER",
+            reasoning: "LEAK-ME-REASONING",
+            pageIndex: 0,
+            operations: [
+              {
+                operationId: "operation-one",
+                kind: "fill",
+                controlKind: "text",
+                verified: true,
+                durationMs: 80
+              }
+            ],
+            fieldOutcomes: [
+              {
+                outcomeId: "outcome-one",
+                canonicalKey: "education.school",
+                controlKind: "native_select",
+                outcome: "fill_failed",
+                failureCode: "OPTION_MATCH_FAILED"
+              }
+            ]
+          }
+        }
+      ]
+    });
+
+    const pageEvent = dashboard.recentRuns[0]?.timeline.find(
+      (entry) => entry.kind === "page_processed"
+    );
+    if (!pageEvent) throw new Error("Expected a page timeline event");
+    pageEvent.label = "LEAK-ME-SERVER-LABEL";
+
+    const markup = renderToStaticMarkup(
+      createElement(ApplicationDashboardView, { dashboard })
+    );
+
+    expect(markup).toContain("Applications");
+    expect(markup).toContain("Submission rate");
+    expect(markup).toContain("Auto-fill rate");
+    expect(markup).toContain("Platform Engineer");
+    expect(markup).toContain("Example Labs");
+    expect(markup).toContain("School selection");
+    expect(markup).toContain("Application page processed");
+    expect(markup).toContain("value-free operation telemetry");
+    for (const secret of [
+      "LEAK-ME-URL",
+      "LEAK-ME-QUESTION",
+      "LEAK-ME-ANSWER",
+      "LEAK-ME-REASONING",
+      "LEAK-ME-SERVER-LABEL"
+    ]) {
+      expect(markup).not.toContain(secret);
+    }
+  });
+
+  it("drops unknown timeline kinds and does not use arbitrary event fields", () => {
+    expect(dashboardTimelineLabel("provider:private-event")).toBeNull();
+    expect(
+      dashboardTimelineDetail({
+        kind: "retry_requested",
+        createdAt: 1,
+        label: "LEAK-ME-LABEL",
+        arbitrary: "LEAK-ME-PAYLOAD"
+      } as never)
+    ).toBeNull();
+  });
+
+  it("keeps the existing task panel when the optional dashboard is absent", () => {
+    const markup = renderToStaticMarkup(
+      createElement(ApplicationInterruptPanel, { enabled: true })
+    );
+
+    expect(markup).toContain("Application control");
+    expect(markup).toContain("Run blocked-application demo");
+    expect(markup).not.toContain(">Insights<");
   });
 });

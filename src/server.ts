@@ -24,10 +24,13 @@ import {
 } from "./storage/cookieSession";
 import {
   convertToModelMessages,
+  createUIMessageStream,
+  createUIMessageStreamResponse,
   generateObject,
   pruneMessages,
   stepCountIs,
-  streamText
+  streamText,
+  type UIMessage
 } from "ai";
 import { z } from "zod";
 import {
@@ -44,7 +47,11 @@ import {
 } from "./agent/model";
 import { buildSystemPrompt } from "./agent/systemPrompt";
 import { createToolRegistry } from "./agent/toolRegistry";
-import { selectActiveTools } from "./agent/intentRouter";
+import {
+  selectActiveTools,
+  trustedDirectApplicationRequest,
+  trustedProviderApplicationRequest
+} from "./agent/intentRouter";
 import { MAX_TOOL_STEPS } from "./agent/orchestration";
 import {
   PendingActionService,
@@ -53,10 +60,12 @@ import {
   type PendingActionStatus,
   type PendingActionToolName
 } from "./agent/pendingActions";
-import type {
-  MemoryEntry,
-  ScheduledGmailEmailInput,
-  ScheduledGmailEmailResult
+import {
+  toolFailure,
+  toolSuccess,
+  type MemoryEntry,
+  type ScheduledGmailEmailInput,
+  type ScheduledGmailEmailResult
 } from "./agent/types";
 import { extractTimeZone } from "./agent/time";
 import { validateScheduledEmailRequest } from "./agent/scheduledEmail";
@@ -94,8 +103,17 @@ import {
   generatedOpenAnswerDelta,
   generatedOpenAnswerKey,
   openAnswerQuestionIdentity,
-  type GeneratedOpenAnswerRequest
+  type GeneratedOpenAnswerRequest,
+  type OpenAnswerUsage
 } from "./applications/openAnswerGenerator";
+import {
+  buildApplicationDashboard,
+  type ApplicationDashboardSnapshot
+} from "./applications/dashboard";
+import {
+  applicationDashboardPageInput,
+  applicationPageTelemetryPayload
+} from "./applications/telemetry";
 import type {
   ApplicantProfile,
   ApplicationPageResult,
@@ -113,6 +131,11 @@ import {
   type JobEvaluationStatus
 } from "./jobs/evaluation";
 import type { JobSummary } from "./jobs/types";
+import {
+  ProviderApplicationError,
+  resolveProviderApplicationUrl,
+  type ProviderApplicationRequest
+} from "./jobs/providerApplication";
 import {
   JOB_EVALUATION_TTL_MS,
   recommendedEvaluationProblem,
@@ -151,6 +174,152 @@ import {
   listLinkedInBrowserSessions,
   startLinkedInBrowserSession
 } from "./jobs/providers/linkedinBrowserRun";
+
+type DirectApplicationStartResult = {
+  runId: string;
+  workflowId: string;
+};
+
+const DIRECT_APPLICATION_START_ERROR_MESSAGE =
+  "The direct application draft could not be started. Verify that your resume is saved, then try again.";
+
+/**
+ * Emits the same tool-shaped UI state as the model-driven path while invoking
+ * only the already-authorized direct workflow. Expected failures stay inside
+ * the tool result so provider/internal error details never reach the client.
+ */
+export function createDirectApplicationStartUiStream(
+  jobUrl: string,
+  start: () => Promise<DirectApplicationStartResult>
+) {
+  return createUIMessageStream<UIMessage>({
+    execute: async ({ writer }) => {
+      const toolCallId = `direct-application-${crypto.randomUUID()}`;
+      const textId = `direct-application-text-${crypto.randomUUID()}`;
+
+      writer.write({ type: "start" });
+      writer.write({ type: "start-step" });
+      writer.write({
+        type: "tool-input-available",
+        toolCallId,
+        toolName: "startDirectApplicationDraft",
+        input: { jobUrl }
+      });
+
+      let message: string;
+      try {
+        const started = await start();
+        writer.write({
+          type: "tool-output-available",
+          toolCallId,
+          output: toolSuccess({
+            started: true,
+            ...started,
+            shadowMode: true,
+            message:
+              "The direct draft is running and will pause before final submission."
+          })
+        });
+        message =
+          `Started the application draft in shadow mode.\n\nRun ID: ${started.runId}\n\n` +
+          "I’ll pause before final submission if approval or more information is needed.";
+      } catch {
+        writer.write({
+          type: "tool-output-available",
+          toolCallId,
+          output: toolFailure(
+            "PROVIDER_ERROR",
+            DIRECT_APPLICATION_START_ERROR_MESSAGE,
+            true
+          )
+        });
+        message = DIRECT_APPLICATION_START_ERROR_MESSAGE;
+      }
+
+      writer.write({ type: "finish-step" });
+      writer.write({ type: "start-step" });
+      writer.write({ type: "text-start", id: textId });
+      writer.write({ type: "text-delta", id: textId, delta: message });
+      writer.write({ type: "text-end", id: textId });
+      writer.write({ type: "finish-step" });
+      writer.write({ type: "finish", finishReason: "stop" });
+    },
+    onError: () => DIRECT_APPLICATION_START_ERROR_MESSAGE
+  });
+}
+
+const PROVIDER_APPLICATION_START_ERROR_MESSAGE =
+  "The provider application link could not be prepared for Auto Apply. Open the job details or try again.";
+
+/** Low-latency provider-card path with only allowlisted, user-safe errors. */
+export function createProviderApplicationStartUiStream(
+  request: ProviderApplicationRequest,
+  start: () => Promise<DirectApplicationStartResult>
+) {
+  return createUIMessageStream<UIMessage>({
+    execute: async ({ writer }) => {
+      const toolCallId = `provider-application-${crypto.randomUUID()}`;
+      const textId = `provider-application-text-${crypto.randomUUID()}`;
+
+      writer.write({ type: "start" });
+      writer.write({ type: "start-step" });
+      writer.write({
+        type: "tool-input-available",
+        toolCallId,
+        toolName: "startProviderApplicationDraft",
+        input: request
+      });
+
+      let message: string;
+      try {
+        const started = await start();
+        writer.write({
+          type: "tool-output-available",
+          toolCallId,
+          output: toolSuccess({
+            started: true,
+            ...started,
+            shadowMode: true,
+            message:
+              "The provider link was verified and the application draft is running."
+          })
+        });
+        message =
+          `Verified the ${request.source} application link and started Auto Apply in shadow mode.\n\nRun ID: ${started.runId}\n\n` +
+          "I’ll pause before final submission if approval or more information is needed.";
+      } catch (error) {
+        const safeMessage =
+          error instanceof ProviderApplicationError
+            ? error.message
+            : PROVIDER_APPLICATION_START_ERROR_MESSAGE;
+        writer.write({
+          type: "tool-output-available",
+          toolCallId,
+          output: toolFailure(
+            error instanceof ProviderApplicationError &&
+              error.code === "linkedin_login_required"
+              ? "AUTHENTICATION_REQUIRED"
+              : "PROVIDER_ERROR",
+            safeMessage,
+            error instanceof ProviderApplicationError
+              ? error.code !== "unsupported_application"
+              : true
+          )
+        });
+        message = safeMessage;
+      }
+
+      writer.write({ type: "finish-step" });
+      writer.write({ type: "start-step" });
+      writer.write({ type: "text-start", id: textId });
+      writer.write({ type: "text-delta", id: textId, delta: message });
+      writer.write({ type: "text-end", id: textId });
+      writer.write({ type: "finish-step" });
+      writer.write({ type: "finish", finishReason: "stop" });
+    },
+    onError: () => PROVIDER_APPLICATION_START_ERROR_MESSAGE
+  });
+}
 
 type MemorySaveResult =
   | {
@@ -208,6 +377,7 @@ type ScheduledEmailStatus =
 
 const RESUME_LANGUAGE_MIGRATION_TIMEOUT_MS = 30_000;
 const APPLICATION_DRAFT_WINDOW_MS = 10 * 60 * 1_000;
+const APPLICATION_DASHBOARD_CACHE_MS = 10_000;
 const MAX_APPLICATION_DRAFTS_PER_FIELD = 5;
 // Keeps the reconstructed data URL within resumeParseRequestSchema's 16 MB
 // bound (28-byte prefix plus four base64 bytes for each three raw bytes).
@@ -247,6 +417,18 @@ type ApplicationDraftRequestState = {
 const APPLICATION_PROFILE_MEMORY_KEYS: Partial<
   Record<CanonicalProfileKey, string>
 > = {
+  "contact.email": "profile:email",
+  "contact.phone": "profile:phone",
+  "contact.location": "profile:location",
+  "contact.address": "profile:address",
+  "contact.addressLine2": "profile:address_line_2",
+  "contact.city": "profile:city",
+  "contact.region": "profile:region",
+  "contact.postalCode": "profile:postal_code",
+  "contact.country": "profile:country",
+  "links.linkedin": "profile:linkedin",
+  "links.github": "profile:github",
+  "links.portfolio": "profile:portfolio",
   "education.school": "profile:education:school",
   "education.degree": "profile:education:degree",
   "education.field": "profile:education:field",
@@ -276,11 +458,15 @@ const APPLICANT_PROFILE_MEMORY_KEYS = [
   "profile:telephone",
   "profile:location",
   "profile:address",
+  "profile:address_line_2",
+  "profile:address2",
   "profile:city",
   "profile:region",
   "profile:state",
+  "profile:country",
   "profile:postal",
   "profile:postal_code",
+  "profile:zip_code",
   "profile:zip",
   "profile:zipcode",
   "profile:linkedin",
@@ -305,6 +491,19 @@ const SENSITIVE_EXACT_MEMORY_KEYS = new Set([
 ]);
 
 const AUTOMATIC_EXACT_PROFILE_KEYS = new Set([
+  "profile:phone",
+  "profile:location",
+  "profile:address",
+  "profile:address_line_2",
+  "profile:city",
+  "profile:region",
+  "profile:state",
+  "profile:country",
+  "profile:postal_code",
+  "profile:zip_code",
+  "profile:linkedin",
+  "profile:github",
+  "profile:portfolio",
   "profile:education:school",
   "profile:education:degree",
   "profile:education:field",
@@ -326,7 +525,7 @@ const AUTOMATIC_EXACT_PROFILE_KEYS = new Set([
 function isAllowedAutomaticProfileKey(key: string) {
   const normalized = key.toLowerCase();
   return (
-    /^(?:profile:(?:name|email|location)|profile:(?:preference|goal):[a-z0-9_-]{1,50})$/i.test(
+    /^(?:profile:(?:name|email|phone|location|address|address_line_2|city|region|state|country|postal_code|zip_code|linkedin|github|portfolio)|profile:(?:preference|goal):[a-z0-9_-]{1,50})$/i.test(
       normalized
     ) || AUTOMATIC_EXACT_PROFILE_KEYS.has(normalized)
   );
@@ -407,6 +606,10 @@ export class ChatAgent extends AIChatAgent<Env> {
     ApplicationDraftRequestState
   >();
   private applicationAnswersInFlight = new Set<string>();
+  private applicationDashboardCache?: {
+    expiresAt: number;
+    snapshot: ApplicationDashboardSnapshot;
+  };
 
   /**
    * Worker-internal Durable Object RPC used by the one-time signed migration
@@ -1254,6 +1457,112 @@ export class ChatAgent extends AIChatAgent<Env> {
     });
   }
 
+  /** Account-local, value-free application activity for the Insights panel. */
+  private applicationDashboard(now = Date.now()) {
+    this.ensureWeek3Tables();
+    if (
+      this.applicationDashboardCache &&
+      this.applicationDashboardCache.expiresAt > now
+    ) {
+      return this.applicationDashboardCache.snapshot;
+    }
+    const cutoff = now - 30 * 24 * 60 * 60 * 1_000;
+    const activeStatuses: ApplicationStatus[] = [
+      "created",
+      "running",
+      "waiting_for_answer",
+      "waiting_for_takeover",
+      "waiting_for_retry",
+      "waiting_for_approval"
+    ];
+    const runs = this.sql<{
+      run_id: string;
+      job_title: string;
+      company: string;
+      ats: string;
+      status: string;
+      current_page: number;
+      created_at: number;
+      updated_at: number;
+    }>`
+      SELECT run_id, job_title, company, ats, status, current_page,
+             created_at, updated_at
+      FROM application_runs
+      WHERE created_at >= ${cutoff}
+         OR status IN (
+           ${activeStatuses[0]}, ${activeStatuses[1]}, ${activeStatuses[2]},
+           ${activeStatuses[3]}, ${activeStatuses[4]}, ${activeStatuses[5]}
+         )
+      ORDER BY updated_at DESC
+      LIMIT 200
+    `.map((row) => ({
+      runId: row.run_id,
+      jobTitle: row.job_title,
+      company: row.company,
+      ats: row.ats,
+      status: row.status,
+      currentPage: row.current_page,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at
+    }));
+    const events = this.sql<{
+      id: string;
+      run_id: string;
+      event_type: string;
+      payload_json: string;
+      created_at: number;
+    }>`
+      SELECT id, run_id, event_type, payload_json, created_at
+      FROM application_events
+      WHERE created_at >= ${cutoff}
+      ORDER BY created_at DESC, rowid DESC
+      LIMIT 2000
+    `.flatMap((row) => {
+      try {
+        return [
+          {
+            id: row.id,
+            runId: row.run_id,
+            eventType: row.event_type,
+            payload: JSON.parse(row.payload_json) as unknown,
+            createdAt: row.created_at
+          }
+        ];
+      } catch {
+        return [];
+      }
+    });
+    const pages = this.sql<{
+      run_id: string;
+      page_index: number;
+      result_json: string;
+      updated_at: number;
+    }>`
+      SELECT run_id, page_index, result_json, updated_at
+      FROM application_pages
+      ORDER BY updated_at DESC
+      LIMIT 500
+    `.flatMap((row) => {
+      try {
+        const result = JSON.parse(row.result_json) as ApplicationPageResult;
+        return [
+          {
+            ...applicationDashboardPageInput(row.run_id, result),
+            updatedAt: row.updated_at
+          }
+        ];
+      } catch {
+        return [];
+      }
+    });
+    const snapshot = buildApplicationDashboard({ runs, events, pages, now });
+    this.applicationDashboardCache = {
+      expiresAt: now + APPLICATION_DASHBOARD_CACHE_MS,
+      snapshot
+    };
+    return snapshot;
+  }
+
   private recordApplicationEvent(
     runId: string,
     eventType: string,
@@ -1269,6 +1578,10 @@ export class ChatAgent extends AIChatAgent<Env> {
       )
     `;
     return id;
+  }
+
+  private recordApplicationModelUsage(runId: string, usage: OpenAnswerUsage) {
+    this.recordApplicationEvent(runId, "model:usage", usage);
   }
 
   private latestApplicationInterrupt(runId: string) {
@@ -2242,6 +2555,37 @@ export class ChatAgent extends AIChatAgent<Env> {
     return payload.data;
   }
 
+  private async getSharedLinkedInSessionId() {
+    const owner = this.name.split(":")[0] || "anonymous";
+    const agent = this.env.ChatAgent.get(
+      this.env.ChatAgent.idFromName(`linkedin:${owner}`)
+    );
+    const response = await agent.fetch(
+      new Request("https://workinghelper.com/internal/linkedin/session", {
+        headers: { "X-WorkingHelper-Internal": "linkedin" }
+      })
+    );
+    const payload = await response.json<{
+      data?: { sessionId?: string | null };
+    }>();
+    return payload.data?.sessionId || null;
+  }
+
+  private async startProviderApplicationWorkflow(
+    request: ProviderApplicationRequest
+  ) {
+    const linkedinSessionId =
+      request.source === "linkedin"
+        ? await this.getSharedLinkedInSessionId()
+        : null;
+    const applyUrl = await resolveProviderApplicationUrl(
+      this.env,
+      request,
+      linkedinSessionId
+    );
+    return this.startSharedApplicationWorkflow("direct", { jobUrl: applyUrl });
+  }
+
   private async startSharedApplicationWorkflow(
     path: "recommended" | "direct",
     body: { evaluationId: string } | { jobUrl: string }
@@ -2663,6 +3007,7 @@ export class ChatAgent extends AIChatAgent<Env> {
             ats: trusted.page.ats,
             surroundingQuestions: trusted.surroundingQuestions
           },
+          onUsage: (usage) => this.recordApplicationModelUsage(runId, usage),
           mode: "assisted"
         });
         answer = answers.get(fieldId)?.trim();
@@ -3710,7 +4055,9 @@ export class ChatAgent extends AIChatAgent<Env> {
 Return only facts the user explicitly stated, not guesses or temporary task details.
 Save useful facts such as name, email, location, education, job-role preferences, work preferences, work authorization, sponsorship needs, recurring goals, and answers the user clearly gives for future job applications.
 Use only these key formats:
-- profile:name, profile:email, profile:location
+- profile:name, profile:email, profile:phone, profile:location
+- profile:address, profile:address_line_2, profile:city, profile:region, profile:country, profile:postal_code
+- profile:linkedin, profile:github, profile:portfolio
 - profile:preference:<short_name>, profile:goal:<short_name>
 - profile:education:school|degree|field|start_date|end_date
 - profile:work:authorization|requires_sponsorship|salary|remote_preference|current_company|current_title|available_date
@@ -3719,7 +4066,9 @@ Demographic and disability values may be saved only when the user clearly and di
 Never extract or save a default time zone here. An explicitly supplied IANA time zone is handled by a separate user-approval action. Do not save passwords, API keys, tokens, financial-account data, government IDs, medical records, or other secrets.
 If there is no durable profile fact, return an empty memories array.`,
         prompt: cleanText,
-        abortSignal: undefined
+        // Profile extraction is advisory and must not delay the user's main
+        // request when the model provider is saturated.
+        abortSignal: AbortSignal.timeout(8_000)
       });
 
       const extracted = result.object as ProfileMemoryExtraction;
@@ -4075,7 +4424,11 @@ If there is no durable profile fact, return an empty memories array.`,
           );
         }
         if (!runId && request.method === "GET") {
-          return successJson({ applications: this.applicationList() });
+          const applications = this.applicationList();
+          return successJson({
+            applications,
+            dashboard: this.applicationDashboard()
+          });
         }
         if (runId && !action && request.method === "GET") {
           const detail = this.applicationDetail(runId);
@@ -4177,6 +4530,29 @@ If there is no durable profile fact, return an empty memories array.`,
 
   async onChatMessage(_onFinish: unknown, options?: OnChatMessageOptions) {
     const latestUserText = this.latestUserMessageText();
+    const directApplication = trustedDirectApplicationRequest(latestUserText);
+    if (directApplication) {
+      return createUIMessageStreamResponse({
+        stream: createDirectApplicationStartUiStream(
+          directApplication.jobUrl,
+          () =>
+            this.startSharedApplicationWorkflow("direct", {
+              jobUrl: directApplication.jobUrl
+            })
+        )
+      });
+    }
+    const providerApplication =
+      trustedProviderApplicationRequest(latestUserText);
+    if (providerApplication) {
+      return createUIMessageStreamResponse({
+        stream: createProviderApplicationStartUiStream(
+          providerApplication,
+          () => this.startProviderApplicationWorkflow(providerApplication)
+        )
+      });
+    }
+
     let agentModel;
 
     try {
@@ -4226,19 +4602,7 @@ If there is no durable profile fact, return an empty memories array.`,
       env: this.env,
       latestUserText,
       getLinkedInSessionId: async () => {
-        const owner = this.name.split(":")[0] || "anonymous";
-        const agent = this.env.ChatAgent.get(
-          this.env.ChatAgent.idFromName(`linkedin:${owner}`)
-        );
-        const response = await agent.fetch(
-          new Request("https://workinghelper.com/internal/linkedin/session", {
-            headers: { "X-WorkingHelper-Internal": "linkedin" }
-          })
-        );
-        const payload = await response.json<{
-          data?: { sessionId?: string | null };
-        }>();
-        return payload.data?.sessionId || null;
+        return this.getSharedLinkedInSessionId();
       },
       getGoogleAccessToken: () => this.getGmailAccessToken(),
       saveMemory: (key, value) => this.saveSharedMemoryValue(key, value),
@@ -4254,6 +4618,8 @@ If there is no durable profile fact, return an empty memories array.`,
         this.startSharedApplicationWorkflow("recommended", { evaluationId }),
       startDirectApplicationWorkflow: (jobUrl) =>
         this.startSharedApplicationWorkflow("direct", { jobUrl }),
+      startProviderApplicationWorkflow: (source, jobUrl) =>
+        this.startProviderApplicationWorkflow({ source, jobUrl }),
       getApplicationStatus: (runId) =>
         this.sharedApplicationRequest<{
           run: ApplicationRun;
@@ -4880,7 +5246,8 @@ If there is no durable profile fact, return an empty memories array.`,
         pageTitle: input.pageTitle,
         sectionHeading: input.sectionHeading,
         ats: input.ats
-      }
+      },
+      onUsage: (usage) => this.recordApplicationModelUsage(input.runId, usage)
     });
     return generatedOpenAnswerDelta(fields, answers);
   }
@@ -4911,7 +5278,7 @@ If there is no durable profile fact, return an empty memories array.`,
   ) {
     this.ensureWeek3Tables();
     const persistedResult = this.redactApplicationPage(result);
-    const operations = persistedResult.operations ?? [];
+    const telemetry = applicationPageTelemetryPayload(result);
     this.sql`
       INSERT OR REPLACE INTO application_pages (
         run_id, page_index, url, title, fingerprint, result_json, updated_at
@@ -4927,24 +5294,7 @@ If there is no durable profile fact, return an empty memories array.`,
           updated_at = ${Date.now()}
       WHERE run_id = ${runId}
     `;
-    this.recordApplicationEvent(runId, "page:observed", {
-      pageIndex: result.pageIndex,
-      fingerprint: result.fingerprint,
-      nextAction: result.nextAction.kind,
-      waitingFieldIds: result.waitingFields.map((field) => field.fieldId),
-      operationCount: operations.length,
-      verifiedOperations: operations.filter((operation) => operation.verified)
-        .length,
-      failedOperations: operations.filter((operation) => !operation.verified)
-        .length,
-      operations: operations.map((operation) => ({
-        kind: operation.kind,
-        controlKind: operation.controlKind,
-        verified: operation.verified,
-        failureCode: operation.failureCode,
-        durationMs: operation.durationMs
-      }))
-    });
+    this.recordApplicationEvent(runId, "page:observed", telemetry);
   }
 
   async workflowCreateApplicationInterrupt(

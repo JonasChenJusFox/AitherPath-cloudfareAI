@@ -132,6 +132,7 @@ export type OptionMatchStrategy =
   | "normalized"
   | "boolean-alias"
   | "token-overlap"
+  | "geographic-alias"
   | "institution-alias"
   | "none";
 
@@ -277,6 +278,146 @@ export function matchControlOption(
     strategy: best.strategy,
     ambiguous
   };
+}
+
+const COUNTRY_ALIASES: Record<string, string> = {
+  au: "australia",
+  ca: "canada",
+  ch: "switzerland",
+  cn: "china",
+  de: "germany",
+  es: "spain",
+  fr: "france",
+  ie: "ireland",
+  in: "india",
+  jp: "japan",
+  nl: "netherlands",
+  se: "sweden",
+  sg: "singapore",
+  us: "united states",
+  usa: "united states",
+  "united states of america": "united states",
+  uk: "united kingdom",
+  gb: "united kingdom",
+  "great britain": "united kingdom",
+  ae: "united arab emirates",
+  uae: "united arab emirates"
+};
+
+const REGION_ALIASES: Record<string, string> = {
+  al: "alabama",
+  ak: "alaska",
+  az: "arizona",
+  ar: "arkansas",
+  ca: "california",
+  co: "colorado",
+  ct: "connecticut",
+  de: "delaware",
+  dc: "district of columbia",
+  fl: "florida",
+  ga: "georgia",
+  hi: "hawaii",
+  id: "idaho",
+  il: "illinois",
+  in: "indiana",
+  ia: "iowa",
+  ks: "kansas",
+  ky: "kentucky",
+  la: "louisiana",
+  me: "maine",
+  md: "maryland",
+  ma: "massachusetts",
+  mi: "michigan",
+  mn: "minnesota",
+  ms: "mississippi",
+  mo: "missouri",
+  mt: "montana",
+  ne: "nebraska",
+  nv: "nevada",
+  nh: "new hampshire",
+  nj: "new jersey",
+  nm: "new mexico",
+  ny: "new york",
+  nc: "north carolina",
+  nd: "north dakota",
+  oh: "ohio",
+  ok: "oklahoma",
+  or: "oregon",
+  pa: "pennsylvania",
+  ri: "rhode island",
+  sc: "south carolina",
+  sd: "south dakota",
+  tn: "tennessee",
+  tx: "texas",
+  ut: "utah",
+  vt: "vermont",
+  va: "virginia",
+  wa: "washington",
+  wv: "west virginia",
+  wi: "wisconsin",
+  wy: "wyoming",
+  ab: "alberta",
+  bc: "british columbia",
+  mb: "manitoba",
+  nb: "new brunswick",
+  nl: "newfoundland and labrador",
+  ns: "nova scotia",
+  nt: "northwest territories",
+  nu: "nunavut",
+  on: "ontario",
+  pe: "prince edward island",
+  qc: "quebec",
+  sk: "saskatchewan",
+  yt: "yukon"
+};
+
+function canonicalGeographicText(value: string, scope: "country" | "region") {
+  const normalized = normalizeOptionText(value);
+  return (
+    (scope === "country" ? COUNTRY_ALIASES : REGION_ALIASES)[normalized] ||
+    normalized
+  );
+}
+
+/** Match common country/state codes without using fuzzy LLM inference. */
+export function matchGeographicOption(
+  target: string,
+  options: Array<string | ControlOption>,
+  scope: "country" | "region"
+): OptionMatch {
+  const normalizedTarget = canonicalGeographicText(target, scope);
+  const aliasMatches = options
+    .map(asControlOption)
+    .map((option, index) => ({ option, index }))
+    .filter(
+      ({ option }) =>
+        !option.disabled &&
+        [option.label, option.value || ""].some(
+          (candidate) =>
+            canonicalGeographicText(candidate, scope) === normalizedTarget
+        )
+    );
+  if (aliasMatches.length === 1) {
+    return {
+      target,
+      option: aliasMatches[0].option,
+      index: aliasMatches[0].index,
+      score: 0.97,
+      strategy: "geographic-alias",
+      ambiguous: false
+    };
+  }
+  if (aliasMatches.length > 1) {
+    return {
+      target,
+      option: aliasMatches[0].option,
+      index: aliasMatches[0].index,
+      score: 0.97,
+      strategy: "geographic-alias",
+      ambiguous: true
+    };
+  }
+  return matchControlOption(target, options);
 }
 
 const INSTITUTION_TOKEN =

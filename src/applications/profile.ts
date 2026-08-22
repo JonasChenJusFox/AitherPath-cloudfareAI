@@ -39,6 +39,68 @@ function splitName(fullName?: string) {
   };
 }
 
+const COMMON_COUNTRY_NAMES = new Set(
+  [
+    "australia",
+    "canada",
+    "china",
+    "france",
+    "germany",
+    "india",
+    "ireland",
+    "japan",
+    "netherlands",
+    "singapore",
+    "spain",
+    "sweden",
+    "switzerland",
+    "united kingdom",
+    "uk",
+    "united states",
+    "united states of america",
+    "usa",
+    "us"
+  ].map((value) => value.toLowerCase())
+);
+
+/**
+ * Derive only high-confidence address components from an explicit resume
+ * location such as "New York, NY 10001, USA". A street address is never
+ * guessed from a general location string.
+ */
+export function structuredLocationParts(location?: string) {
+  const parts = (location || "")
+    .split(",")
+    .map((part) => part.replace(/\s+/g, " ").trim())
+    .filter(Boolean);
+  const result: {
+    city?: string;
+    region?: string;
+    postalCode?: string;
+    country?: string;
+  } = {};
+  if (parts.length < 2 || parts.some((part) => part.length > 100)) {
+    return result;
+  }
+
+  const remaining = [...parts];
+  const possibleCountry = remaining.at(-1)!;
+  if (COMMON_COUNTRY_NAMES.has(possibleCountry.toLowerCase())) {
+    result.country = possibleCountry;
+    remaining.pop();
+  }
+  const regionPostal = remaining
+    .at(-1)
+    ?.match(/^([A-Z]{2,3})(?:\s+([A-Z0-9][A-Z0-9 -]{2,11}))?$/);
+  if (regionPostal) {
+    result.region = regionPostal[1];
+    if (regionPostal[2]) result.postalCode = regionPostal[2].trim();
+    remaining.pop();
+  }
+  if (remaining.length === 1) result.city = remaining[0];
+  return result;
+}
+
 export function buildApplicantProfile(
   resume: ResumeProfile,
   memories: MemoryEntry[],
@@ -53,6 +115,9 @@ export function buildApplicantProfile(
   // experience records are therefore the safest non-inferred primary values.
   const primaryEducation = resume.education[0];
   const primaryExperience = resume.experience[0];
+  const savedLocation =
+    exactMemoryValue(memories, ["profile:location"]) || resume.location;
+  const locationParts = structuredLocationParts(savedLocation);
   return {
     identity: { fullName, ...names },
     contact: {
@@ -60,17 +125,26 @@ export function buildApplicantProfile(
       phone:
         exactMemoryValue(memories, ["profile:phone", "profile:telephone"]) ||
         resume.phone,
-      location:
-        exactMemoryValue(memories, ["profile:location"]) || resume.location,
+      location: savedLocation,
       address: exactMemoryValue(memories, ["profile:address"]),
-      city: exactMemoryValue(memories, ["profile:city"]),
-      region: exactMemoryValue(memories, ["profile:region", "profile:state"]),
-      postalCode: exactMemoryValue(memories, [
-        "profile:postal_code",
-        "profile:postal",
-        "profile:zip_code",
-        "profile:zip"
-      ])
+      addressLine2: exactMemoryValue(memories, [
+        "profile:address_line_2",
+        "profile:address2"
+      ]),
+      city: exactMemoryValue(memories, ["profile:city"]) || locationParts.city,
+      region:
+        exactMemoryValue(memories, ["profile:region", "profile:state"]) ||
+        locationParts.region,
+      postalCode:
+        exactMemoryValue(memories, [
+          "profile:postal_code",
+          "profile:postal",
+          "profile:zip_code",
+          "profile:zipcode",
+          "profile:zip"
+        ]) || locationParts.postalCode,
+      country:
+        exactMemoryValue(memories, ["profile:country"]) || locationParts.country
     },
     links: {
       linkedin:

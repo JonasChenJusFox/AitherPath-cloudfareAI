@@ -35,12 +35,14 @@ import {
 } from "./legacyChatMigration";
 
 const INTERNAL_DIRECTORY_HEADER = "account-chat-directory";
+const ENTRY_CHAT_DRAFT_TTL_MS = 24 * 60 * 60 * 1000;
 
 type ChatReviewRow = {
   id: string;
   title: string;
   created_at: number;
   updated_at: number;
+  is_draft: number;
 };
 
 type LegacyMigrationReceiptRow = {
@@ -70,6 +72,7 @@ export type AccountChatReview = {
   title: string;
   createdAt: number;
   updatedAt: number;
+  isDraft: boolean;
 };
 
 type AuthenticatedAccount = {
@@ -83,7 +86,8 @@ function toReview(row: ChatReviewRow): AccountChatReview {
     id: row.id,
     title: row.title,
     createdAt: row.created_at,
-    updatedAt: row.updated_at
+    updatedAt: row.updated_at,
+    isDraft: row.is_draft === 1
   };
 }
 
@@ -95,7 +99,22 @@ export class ChatDirectory extends DurableObject<Env> {
         id TEXT PRIMARY KEY,
         title TEXT NOT NULL,
         created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
+        updated_at INTEGER NOT NULL,
+        is_draft INTEGER NOT NULL DEFAULT 0
+      )
+    `);
+    const chatReviewColumns = this.ctx.storage.sql
+      .exec<{ name: string }>("PRAGMA table_info(chat_reviews)")
+      .toArray();
+    if (!chatReviewColumns.some(({ name }) => name === "is_draft")) {
+      this.ctx.storage.sql.exec(
+        "ALTER TABLE chat_reviews ADD COLUMN is_draft INTEGER NOT NULL DEFAULT 0"
+      );
+    }
+    this.ctx.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS chat_review_tombstones (
+        id TEXT PRIMARY KEY,
+        deleted_at INTEGER NOT NULL
       )
     `);
     this.ctx.storage.sql.exec(`
@@ -138,12 +157,16 @@ export class ChatDirectory extends DurableObject<Env> {
       this.ctx.storage.sql.exec(
         `
           INSERT OR IGNORE INTO chat_reviews (id, title, created_at, updated_at)
-          VALUES (?, ?, ?, ?)
+          SELECT ?, ?, ?, ?
+          WHERE NOT EXISTS (
+            SELECT 1 FROM chat_review_tombstones WHERE id = ?
+          )
         `,
         review.id,
         review.title,
         review.createdAt,
-        review.updatedAt
+        review.updatedAt,
+        review.id
       );
     }
     return this.listReviews();
@@ -178,7 +201,7 @@ export class ChatDirectory extends DurableObject<Env> {
   private listReviews() {
     return this.ctx.storage.sql
       .exec<ChatReviewRow>(`
-        SELECT id, title, created_at, updated_at
+        SELECT id, title, created_at, updated_at, is_draft
         FROM chat_reviews
         ORDER BY updated_at DESC, created_at DESC
       `)
@@ -190,7 +213,7 @@ export class ChatDirectory extends DurableObject<Env> {
     const row = this.ctx.storage.sql
       .exec<ChatReviewRow>(
         `
-          SELECT id, title, created_at, updated_at
+          SELECT id, title, created_at, updated_at, is_draft
           FROM chat_reviews
           WHERE id = ?
           LIMIT 1
@@ -214,7 +237,45 @@ export class ChatDirectory extends DurableObject<Env> {
       now,
       now
     );
-    return { id, title, createdAt: now, updatedAt: now };
+    return { id, title, createdAt: now, updatedAt: now, isDraft: false };
+  }
+
+  private ensureReview(chatId: string, title = ACCOUNT_CHAT_DEFAULT_TITLE) {
+    const now = Date.now();
+    const wasExplicitlyDeleted =
+      this.ctx.storage.sql
+        .exec<{ id: string }>(
+          `SELECT id FROM chat_review_tombstones WHERE id = ? LIMIT 1`,
+          chatId
+        )
+        .toArray().length > 0;
+    if (wasExplicitlyDeleted) return null;
+
+    this.ctx.storage.sql.exec(
+      `DELETE FROM chat_reviews WHERE is_draft = 1 AND updated_at < ?`,
+      now - ENTRY_CHAT_DRAFT_TTL_MS
+    );
+    this.ctx.storage.sql.exec(
+      `
+        INSERT OR IGNORE INTO chat_reviews (
+          id,
+          title,
+          created_at,
+          updated_at,
+          is_draft
+        ) VALUES (?, ?, ?, ?, 1)
+      `,
+      chatId,
+      title,
+      now,
+      now
+    );
+    this.ctx.storage.sql.exec(
+      `UPDATE chat_reviews SET updated_at = ? WHERE id = ? AND is_draft = 1`,
+      now,
+      chatId
+    );
+    return this.getReview(chatId)!;
   }
 
   private ensureAtLeastOneReview() {
@@ -240,10 +301,12 @@ export class ChatDirectory extends DurableObject<Env> {
         const body = (await request.json().catch(() => ({}))) as {
           title?: unknown;
         };
+        const review = this.createReview(
+          normalizeAccountChatTitle(body.title) || ACCOUNT_CHAT_DEFAULT_TITLE
+        );
         return Response.json({
-          review: this.createReview(
-            normalizeAccountChatTitle(body.title) || ACCOUNT_CHAT_DEFAULT_TITLE
-          )
+          review,
+          reviews: this.listReviews()
         });
       }
       return new Response("Method not allowed", { status: 405 });
@@ -253,6 +316,38 @@ export class ChatDirectory extends DurableObject<Env> {
     const chatId = match?.[1] ? decodeURIComponent(match[1]) : null;
     if (!isValidAccountChatId(chatId)) {
       return new Response("Not found", { status: 404 });
+    }
+
+    if (request.method === "PUT") {
+      const body = (await request.json().catch(() => ({}))) as {
+        title?: unknown;
+      };
+      const review = this.ensureReview(
+        chatId!,
+        normalizeAccountChatTitle(body.title) || ACCOUNT_CHAT_DEFAULT_TITLE
+      );
+      if (!review) return new Response("Not found", { status: 404 });
+      return Response.json({ review, reviews: this.listReviews() });
+    }
+
+    if (request.method === "DELETE") {
+      // DELETE is intentionally idempotent: if the first response is lost,
+      // retrying must still return a usable directory instead of trapping the
+      // browser on a chat that no longer exists.
+      this.ctx.storage.sql.exec(
+        `
+          INSERT INTO chat_review_tombstones (id, deleted_at)
+          VALUES (?, ?)
+          ON CONFLICT(id) DO UPDATE SET deleted_at = excluded.deleted_at
+        `,
+        chatId,
+        Date.now()
+      );
+      this.ctx.storage.sql.exec(
+        `DELETE FROM chat_reviews WHERE id = ?`,
+        chatId
+      );
+      return Response.json({ reviews: this.ensureAtLeastOneReview() });
     }
 
     const current = this.getReview(chatId!);
@@ -268,21 +363,18 @@ export class ChatDirectory extends DurableObject<Env> {
       const title = normalizeAccountChatTitle(body.title) || current.title;
       const updatedAt = Date.now();
       this.ctx.storage.sql.exec(
-        `UPDATE chat_reviews SET title = ?, updated_at = ? WHERE id = ?`,
+        `
+          UPDATE chat_reviews
+          SET title = ?, updated_at = ?, is_draft = 0
+          WHERE id = ?
+        `,
         title,
         updatedAt,
         chatId
       );
       return Response.json({
-        review: { ...current, title, updatedAt }
+        review: { ...current, title, updatedAt, isDraft: false }
       });
-    }
-    if (request.method === "DELETE") {
-      this.ctx.storage.sql.exec(
-        `DELETE FROM chat_reviews WHERE id = ?`,
-        chatId
-      );
-      return Response.json({ reviews: this.ensureAtLeastOneReview() });
     }
     return new Response("Method not allowed", { status: 405 });
   }
@@ -557,10 +649,13 @@ async function handleDirectoryApi(
   if (!isValidAccountChatId(chatId)) {
     throw new ApiError("VALIDATION_ERROR", "Chat not found.", 404);
   }
-  if (!["GET", "PATCH", "DELETE"].includes(request.method)) {
+  if (!["GET", "PUT", "PATCH", "DELETE"].includes(request.method)) {
     throw new ApiError("VALIDATION_ERROR", "Method not allowed.", 405);
   }
-  const body = request.method === "PATCH" ? await request.text() : undefined;
+  const body =
+    request.method === "PATCH" || request.method === "PUT"
+      ? await request.text()
+      : undefined;
   const response = await callDirectory(
     env,
     account.ownerKey,
@@ -587,13 +682,27 @@ async function handleAccountAgentRoute(
   if (!isValidAccountChatId(chatId)) {
     throw new ApiError("VALIDATION_ERROR", "A valid chat ID is required.", 400);
   }
-  await requireChatMembership(env, account.ownerKey, chatId!);
-  const agent = accountChatAgent(env, account.ownerKey, chatId!);
 
   if (
     url.pathname === "/api/account-chat/auth-sync" &&
     request.method === "POST"
   ) {
+    // This single directory request both verifies membership and promotes the
+    // page-start draft. Durable Object request serialization makes the check
+    // and promotion atomic with respect to deletion and stale-draft cleanup.
+    const promotionResponse = await callDirectory(
+      env,
+      account.ownerKey,
+      `/internal/chats/${encodeURIComponent(chatId!)}`,
+      { method: "PATCH", body: JSON.stringify({}) }
+    );
+    if (promotionResponse.status === 404) {
+      throw new ApiError("VALIDATION_ERROR", "Chat not found.", 404);
+    }
+    if (!promotionResponse.ok) {
+      throw new ApiError("STORAGE_ERROR", "Unable to prepare this chat.", 500);
+    }
+    const agent = accountChatAgent(env, account.ownerKey, chatId!);
     const syncUrl = new URL(request.url);
     syncUrl.pathname = "/internal/auth-sync";
     const response = await agent.fetch(
@@ -611,6 +720,8 @@ async function handleAccountAgentRoute(
     return withSessionCookies(response, account.session.cookies);
   }
 
+  await requireChatMembership(env, account.ownerKey, chatId!);
+  const agent = accountChatAgent(env, account.ownerKey, chatId!);
   return withSessionCookies(
     await agent.fetch(request),
     account.session.cookies
@@ -618,9 +729,10 @@ async function handleAccountAgentRoute(
 }
 
 /**
- * Authenticated chat routing. The browser supplies only a server-issued chat
- * ID; the Google subject and Durable Object owner are resolved from verified
- * HttpOnly OAuth cookies on every request.
+ * Authenticated chat routing. The browser supplies only a validated random
+ * chat ID; the Google subject and Durable Object owner are resolved from
+ * verified HttpOnly OAuth cookies on every request. PUT creation stays scoped
+ * to that owner and is idempotent for reliable page-start retries.
  */
 export async function handleAccountChatRoutes(
   request: Request,

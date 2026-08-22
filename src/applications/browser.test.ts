@@ -1,14 +1,18 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  MAX_DISCOVERED_APPLICATION_CONTROLS,
+  MAX_DISCOVERED_OPTION_PREVIEW,
   OFFER_DEADLINE_PRESENCE_ANSWER_ID,
   assertExpectedBrowserAction,
   canShadowClick,
   classifyAction,
   controlledListboxSelector,
+  controlFailureCode,
   countRepeatableItems,
   currentRunAnswerForDescriptor,
   detectAts,
   detectSubmissionOutcome,
+  descriptorHasObservedValue,
   descriptorControlKind,
   expectedCheckStateForField,
   isAllowedApplicationUrl,
@@ -24,6 +28,7 @@ import {
   repeatableSectionsFromFields,
   requiresCurrentRunConditionalAnswer,
   resolveApplicationField,
+  resolvedFieldNeedsMutation,
   resolvedFieldsInFillOrder,
   sameApplicationAction,
   scopeRepeatableAction,
@@ -31,6 +36,9 @@ import {
   setNativeCheckedWithFallback,
   shouldApplyResolvedField,
   shouldFillResolvedField,
+  shouldRequireControlTakeover,
+  shouldRequestSiteRejectedCorrection,
+  shouldRetryControlFailure,
   stableFieldId,
   structuralFingerprintFields,
   waitingFieldFor,
@@ -79,6 +87,11 @@ const repeatableProfile = {
 } satisfies ApplicantProfile;
 
 describe("application browser safety", () => {
+  it("keeps long forms while bounding each select preview", () => {
+    expect(MAX_DISCOVERED_APPLICATION_CONTROLS).toBe(400);
+    expect(MAX_DISCOVERED_OPTION_PREVIEW).toBe(80);
+  });
+
   it("forces an exact native checkbox only after normal actionability fails", async () => {
     const setChecked = vi
       .fn()
@@ -355,6 +368,192 @@ describe("application browser safety", () => {
         { label: "TypeScript", selected: true }
       ])
     ).toEqual({ index: 0, label: "Java", shouldClick: true });
+  });
+
+  it("skips controls whose verified live state already matches the answer", () => {
+    const mapping = {
+      fieldId: "city",
+      canonicalKey: "contact.city" as const,
+      confidence: 1,
+      requiresUser: false,
+      sensitive: false,
+      valueSource: "profile" as const,
+      evidence: []
+    };
+    const resolved = resolveApplicationField(
+      {
+        fieldId: "city",
+        tag: "input",
+        type: "text",
+        controlKind: "text",
+        label: "City",
+        currentValue: "New York",
+        required: true,
+        locatorHint: "#city"
+      },
+      mapping,
+      undefined,
+      "New York"
+    );
+
+    expect(resolvedFieldNeedsMutation(resolved)).toBe(false);
+    expect(
+      resolvedFieldNeedsMutation({
+        ...resolved,
+        descriptor: { ...resolved.descriptor, currentValue: "Boston" }
+      })
+    ).toBe(true);
+
+    const checked = resolveApplicationField(
+      {
+        fieldId: "consent",
+        tag: "input",
+        type: "checkbox",
+        controlKind: "checkbox",
+        label: "I agree",
+        checked: true,
+        required: false,
+        locatorHint: "#consent"
+      },
+      { ...mapping, fieldId: "consent", canonicalKey: null },
+      "Yes",
+      undefined
+    );
+    expect(resolvedFieldNeedsMutation(checked)).toBe(false);
+    expect(descriptorHasObservedValue(checked.descriptor)).toBe(true);
+  });
+
+  it("uses total option count when a large select preview is compacted", () => {
+    const descriptor: FormFieldDescriptor = {
+      fieldId: "school",
+      tag: "select",
+      controlKind: "native_select",
+      label: "University",
+      options: Array.from({ length: 80 }, (_, index) => `School ${index}`),
+      optionCount: 90,
+      optionsTruncated: true,
+      required: true,
+      locatorHint: "#school"
+    };
+    const field = resolveApplicationField(
+      descriptor,
+      {
+        fieldId: descriptor.fieldId,
+        canonicalKey: "education.school",
+        confidence: 0,
+        requiresUser: true,
+        sensitive: false,
+        valueSource: "missing",
+        evidence: []
+      },
+      undefined,
+      undefined
+    );
+
+    expect(waitingFieldFor(field)).toMatchObject({
+      inputType: "text",
+      options: undefined
+    });
+  });
+
+  it("asks for correction instead of reapplying a site-rejected address", () => {
+    const descriptor: FormFieldDescriptor = {
+      fieldId: "postal",
+      tag: "input",
+      type: "text",
+      controlKind: "text",
+      label: "Postal code",
+      currentValue: "ABCDE",
+      ariaInvalid: true,
+      required: true,
+      locatorHint: "#postal"
+    };
+    const mapping = {
+      fieldId: "postal",
+      canonicalKey: "contact.postalCode" as const,
+      confidence: 1,
+      requiresUser: false,
+      sensitive: false,
+      valueSource: "profile" as const,
+      evidence: []
+    };
+    const field = resolveApplicationField(
+      descriptor,
+      mapping,
+      undefined,
+      "ABCDE"
+    );
+
+    expect(descriptorHasObservedValue(field.descriptor)).toBe(true);
+    expect(shouldRequestSiteRejectedCorrection(field)).toBe(true);
+    expect(waitingFieldFor(field, true)?.reason).toMatch(/rejected/i);
+
+    const corrected = resolveApplicationField(
+      descriptor,
+      mapping,
+      "10001",
+      "ABCDE"
+    );
+    expect(resolvedFieldNeedsMutation(corrected)).toBe(true);
+    expect(shouldRequestSiteRejectedCorrection(corrected)).toBe(false);
+  });
+
+  it("retries transient control failures but asks for deterministic corrections", () => {
+    expect(
+      controlFailureCode(
+        new Error("locator.selectOption: Timeout 30000ms exceeded")
+      )
+    ).toBe("CONTROL_INTERACTION_FAILED");
+    expect(
+      controlFailureCode(
+        new Error('[role="option"] was detached from the document')
+      )
+    ).toBe("CONTROL_INTERACTION_FAILED");
+    expect(
+      controlFailureCode(
+        new Error("No unambiguous option matched the saved answer.")
+      )
+    ).toBe("OPTION_MATCH_FAILED");
+    expect(shouldRetryControlFailure("CONTROL_INTERACTION_FAILED")).toBe(true);
+    expect(shouldRetryControlFailure("CONTROL_VERIFICATION_FAILED")).toBe(true);
+    expect(shouldRetryControlFailure("OPTION_MATCH_FAILED")).toBe(false);
+    expect(shouldRetryControlFailure("DATE_VALUE_INVALID")).toBe(false);
+    expect(shouldRetryControlFailure("CONTROL_NOT_INTERACTABLE")).toBe(false);
+    expect(shouldRetryControlFailure("RESUME_FILE_UNAVAILABLE")).toBe(false);
+    expect(shouldRetryControlFailure("CONTROL_UNSUPPORTED")).toBe(false);
+    expect(shouldRequireControlTakeover("CONTROL_UNSUPPORTED")).toBe(true);
+    expect(shouldRequireControlTakeover("RESUME_FILE_UNAVAILABLE")).toBe(true);
+    expect(shouldRequireControlTakeover("CONTROL_INTERACTION_FAILED")).toBe(
+      false
+    );
+  });
+
+  it("ignores inactive disabled conditional controls", () => {
+    const field = resolveApplicationField(
+      {
+        fieldId: "conditional-date",
+        tag: "input",
+        type: "date",
+        controlKind: "date",
+        label: "Deadline",
+        disabled: true,
+        required: true,
+        locatorHint: "#conditional-date"
+      },
+      {
+        fieldId: "conditional-date",
+        canonicalKey: null,
+        confidence: 0,
+        requiresUser: true,
+        sensitive: false,
+        valueSource: "missing",
+        evidence: []
+      },
+      undefined,
+      undefined
+    );
+
+    expect(waitingFieldFor(field)).toBeNull();
   });
 
   it("passes one native option for single select and an array for multiselect", () => {

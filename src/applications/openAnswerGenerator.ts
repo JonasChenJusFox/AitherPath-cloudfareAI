@@ -15,9 +15,17 @@ export const MAX_GENERATED_ANSWER_STATE_ENTRIES = 120;
 
 const OPEN_ANSWER_TIMEOUT_MS = 20_000;
 const MAX_QUESTION_LENGTH = 1500;
-const MAX_EVIDENCE_ITEMS = 36;
+// Keep the sanitized candidate pool large enough to cover every bounded resume
+// section. Request-time selection below is what enforces the much smaller
+// token budget; truncating this pool first would make a relevant later role or
+// project impossible to recover.
+const MAX_EVIDENCE_ITEMS = 220;
 const MAX_EVIDENCE_ITEM_LENGTH = 800;
-const MAX_TOTAL_EVIDENCE_LENGTH = 12_000;
+const MAX_TOTAL_EVIDENCE_LENGTH = MAX_EVIDENCE_ITEMS * MAX_EVIDENCE_ITEM_LENGTH;
+export const MAX_BATCH_EVIDENCE_ITEMS = 18;
+export const MAX_BATCH_EVIDENCE_PAYLOAD_LENGTH = 6_000;
+export const MAX_BATCH_PROJECT_EVIDENCE_ITEMS = 4;
+export const MAX_CONCURRENT_OPEN_ANSWER_BATCHES = 2;
 const MAX_SURROUNDING_QUESTIONS = 4;
 const MAX_SURROUNDING_QUESTION_LENGTH = 500;
 
@@ -47,11 +55,20 @@ export type OpenAnswerGenerationInput = {
   company?: string;
   jobTitle?: string;
   page?: OpenAnswerPageContext;
+  /** Numeric-only usage telemetry; callers must not persist prompt content. */
+  onUsage?: (usage: OpenAnswerUsage) => void;
   /**
    * Automatic generation remains deliberately narrow. `assisted` is used
    * only after an authenticated user explicitly asks for an editable draft.
    */
   mode?: "automatic" | "assisted";
+};
+
+export type OpenAnswerUsage = {
+  requestCount: 1;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
 };
 
 export type GeneratedOpenAnswerRequest = OpenApplicationQuestion & {
@@ -87,11 +104,36 @@ type SafeEvidence = {
 type ResponsesBody = {
   status?: string;
   output_text?: string;
+  usage?: {
+    input_tokens?: number;
+    output_tokens?: number;
+    total_tokens?: number;
+  };
   output?: Array<{
     type?: string;
     content?: Array<{ type?: string; text?: string }>;
   }>;
 };
+
+function responseUsage(body: ResponsesBody): OpenAnswerUsage | undefined {
+  if (!body.usage || typeof body.usage !== "object") return undefined;
+  const safeTokenCount = (value: unknown) =>
+    typeof value === "number" &&
+    Number.isSafeInteger(value) &&
+    value >= 0 &&
+    value <= 20_000_000
+      ? value
+      : 0;
+  const inputTokens = safeTokenCount(body.usage.input_tokens);
+  const outputTokens = safeTokenCount(body.usage.output_tokens);
+  const reportedTotal = safeTokenCount(body.usage.total_tokens);
+  return {
+    requestCount: 1,
+    inputTokens,
+    outputTokens,
+    totalTokens: reportedTotal || inputTokens + outputTokens
+  };
+}
 
 type EligibleQuestion = OpenApplicationQuestion & {
   questionText: string;
@@ -586,6 +628,214 @@ export function buildOpenAnswerEvidence(
   return evidence;
 }
 
+const RELEVANCE_STOP_WORDS = new Set([
+  "a",
+  "about",
+  "an",
+  "and",
+  "any",
+  "are",
+  "at",
+  "be",
+  "for",
+  "from",
+  "how",
+  "i",
+  "in",
+  "is",
+  "it",
+  "of",
+  "on",
+  "or",
+  "our",
+  "please",
+  "provide",
+  "relevant",
+  "share",
+  "tell",
+  "that",
+  "the",
+  "this",
+  "to",
+  "us",
+  "what",
+  "which",
+  "why",
+  "with",
+  "you",
+  "your"
+]);
+
+const KEY_OVERVIEW_EVIDENCE_IDS = new Set([
+  "resume:summary",
+  "profile:work:current-role",
+  "profile:education:primary"
+]);
+
+function relevanceTokens(value: string | undefined) {
+  return (
+    (value || "")
+      .normalize("NFKD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase()
+      .match(/[\p{L}\p{N}+#.]{2,}/gu)
+      ?.filter((token) => !RELEVANCE_STOP_WORDS.has(token)) || []
+  );
+}
+
+function addWeightedRelevanceTerms(
+  terms: Map<string, number>,
+  value: string | undefined,
+  weight: number
+) {
+  for (const token of relevanceTokens(value)) {
+    terms.set(token, Math.max(weight, terms.get(token) || 0));
+  }
+}
+
+function evidenceKindAffinity(
+  kind: SafeEvidence["kind"],
+  questionText: string,
+  professionalChoice: boolean
+) {
+  let score = 0;
+  if (
+    /\b(?:projects?|built|created|delivered|systems?|products?)\b/i.test(
+      questionText
+    )
+  ) {
+    if (kind === "project") score += 12;
+    if (kind === "experience") score += 5;
+  }
+  if (
+    /\b(?:experience|background|career|employment|responsibilit(?:y|ies)|role)\b/i.test(
+      questionText
+    )
+  ) {
+    if (kind === "experience") score += 12;
+    if (kind === "profile") score += 4;
+  }
+  if (
+    /\b(?:skills?|technical|engineering|technolog(?:y|ies)|programming)\b/i.test(
+      questionText
+    )
+  ) {
+    if (kind === "skill") score += 10;
+    if (kind === "project" || kind === "experience") score += 4;
+  }
+  if (
+    /\b(?:education|degree|school|university|college|training)\b/i.test(
+      questionText
+    )
+  ) {
+    if (kind === "education") score += 12;
+    if (kind === "profile") score += 4;
+  }
+  if (
+    /\b(?:interest|motivation|join|apply|company|team)\b/i.test(questionText)
+  ) {
+    if (kind === "summary") score += 8;
+    if (kind === "project" || kind === "experience") score += 4;
+  }
+  if (professionalChoice) {
+    if (kind === "skill" || kind === "project" || kind === "experience") {
+      score += 8;
+    }
+  }
+  return score;
+}
+
+function evidencePayloadLength(items: SafeEvidence[]) {
+  return JSON.stringify(items).length;
+}
+
+/**
+ * Select a compact, deterministic evidence view for one model batch.
+ *
+ * Selection never rewrites an evidence item: IDs and text remain exactly as
+ * produced by the safety-filtered candidate builder. Key profile overviews are
+ * retained first, then the remaining items are ranked by the current batch's
+ * questions, choices, and target job. Whole items that do not fit are skipped
+ * instead of being truncated a second time.
+ */
+export function selectOpenAnswerEvidenceForBatch(
+  evidence: SafeEvidence[],
+  fields: EligibleQuestion[],
+  context: Pick<OpenAnswerGenerationInput, "company" | "jobTitle" | "page">
+) {
+  const terms = new Map<string, number>();
+  for (const field of fields) {
+    addWeightedRelevanceTerms(terms, field.questionText, 5);
+    for (const option of field.options || []) {
+      addWeightedRelevanceTerms(terms, option, 4);
+    }
+  }
+  addWeightedRelevanceTerms(terms, context.jobTitle, 5);
+  addWeightedRelevanceTerms(terms, context.company, 2);
+  addWeightedRelevanceTerms(terms, context.page?.sectionHeading, 2);
+  addWeightedRelevanceTerms(terms, context.page?.pageTitle, 1);
+  for (const question of context.page?.surroundingQuestions || []) {
+    addWeightedRelevanceTerms(terms, question, 1);
+  }
+
+  const combinedQuestions = fields
+    .map((field) => field.questionText)
+    .join(" ")
+    .slice(0, MAX_QUESTION_LENGTH * OPEN_ANSWER_BATCH_SIZE);
+  const professionalChoice = fields.some(
+    (field) => field.controlKind === "multiselect"
+  );
+  const ranked = evidence
+    .map((item, index) => {
+      const itemTokens = new Set(relevanceTokens(item.text));
+      const lexicalScore = [...terms].reduce(
+        (score, [term, weight]) => score + (itemTokens.has(term) ? weight : 0),
+        0
+      );
+      return {
+        item,
+        index,
+        score:
+          lexicalScore * 10 +
+          evidenceKindAffinity(item.kind, combinedQuestions, professionalChoice)
+      };
+    })
+    .sort(
+      (left, right) => right.score - left.score || left.index - right.index
+    );
+
+  const selected: SafeEvidence[] = [];
+  const selectedIds = new Set<string>();
+  let projectCount = 0;
+  const add = (item: SafeEvidence) => {
+    if (
+      selectedIds.has(item.id) ||
+      selected.length >= MAX_BATCH_EVIDENCE_ITEMS ||
+      (item.kind === "project" &&
+        projectCount >= MAX_BATCH_PROJECT_EVIDENCE_ITEMS)
+    ) {
+      return;
+    }
+    const candidate = [...selected, item];
+    if (evidencePayloadLength(candidate) > MAX_BATCH_EVIDENCE_PAYLOAD_LENGTH) {
+      return;
+    }
+    selected.push(item);
+    selectedIds.add(item.id);
+    if (item.kind === "project") projectCount += 1;
+  };
+
+  // These concise records give the model stable applicant context even when
+  // the current question has few useful lexical terms (for example, a short
+  // assisted follow-up). Sensitive overview items were already removed by
+  // buildOpenAnswerEvidence and therefore cannot be restored here.
+  for (const item of evidence) {
+    if (KEY_OVERVIEW_EVIDENCE_IDS.has(item.id)) add(item);
+  }
+  for (const { item } of ranked) add(item);
+  return selected;
+}
+
 function outputText(body: ResponsesBody) {
   if (body.output_text?.trim()) return body.output_text.trim();
   for (const item of body.output || []) {
@@ -845,8 +1095,11 @@ Keep each answer within its supplied maxLength. Return one result for every fiel
     const transient =
       response.status === 408 ||
       response.status === 409 ||
-      response.status === 429 ||
       (response.status >= 500 && response.status <= 599);
+    // A quota/rate-limit response is not improved by immediately issuing the
+    // same paid-model request again. Fail the batch quickly so the editable
+    // HITL field remains available to the user.
+    if (response.status === 429) return new Map<string, string>();
     if (attempt === 0 && transient && !signal.aborted) continue;
     return new Map<string, string>();
   }
@@ -854,6 +1107,14 @@ Keep each answer within its supplied maxLength. Return one result for every fiel
 
   try {
     const body = (await response.json()) as ResponsesBody;
+    const usage = responseUsage(body);
+    if (usage) {
+      try {
+        context.onUsage?.(usage);
+      } catch {
+        // Usage reporting is best-effort and must never block an application.
+      }
+    }
     if (body.status === "incomplete") return new Map<string, string>();
     const text = outputText(body);
     if (!text) return new Map<string, string>();
@@ -902,20 +1163,45 @@ export async function generateOpenApplicationAnswers(
   const evidence = buildOpenAnswerEvidence(input.profile);
   if (evidence.length === 0) return new Map();
 
-  const generated = new Map<string, string>();
-  for (
-    let index = 0;
-    index < eligible.length;
-    index += OPEN_ANSWER_BATCH_SIZE
-  ) {
-    const batch = eligible.slice(index, index + OPEN_ANSWER_BATCH_SIZE);
-    const answers = await requestOpenAnswerBatch(env, batch, evidence, {
+  const batches = Array.from(
+    { length: Math.ceil(eligible.length / OPEN_ANSWER_BATCH_SIZE) },
+    (_, index) =>
+      eligible.slice(
+        index * OPEN_ANSWER_BATCH_SIZE,
+        (index + 1) * OPEN_ANSWER_BATCH_SIZE
+      )
+  );
+  const generateBatch = async (batch: EligibleQuestion[]) => {
+    const context = {
       company: input.company,
       jobTitle: input.jobTitle,
       page: input.page,
-      mode: input.mode
-    });
-    for (const [fieldId, answer] of answers) generated.set(fieldId, answer);
+      mode: input.mode,
+      onUsage: input.onUsage
+    };
+    const batchEvidence = selectOpenAnswerEvidenceForBatch(
+      evidence,
+      batch,
+      context
+    );
+    if (batchEvidence.length === 0) return new Map<string, string>();
+    return requestOpenAnswerBatch(env, batch, batchEvidence, context);
+  };
+
+  const generated = new Map<string, string>();
+  for (
+    let index = 0;
+    index < batches.length;
+    index += MAX_CONCURRENT_OPEN_ANSWER_BATCHES
+  ) {
+    const wave = await Promise.all(
+      batches
+        .slice(index, index + MAX_CONCURRENT_OPEN_ANSWER_BATCHES)
+        .map(generateBatch)
+    );
+    for (const answers of wave) {
+      for (const [fieldId, answer] of answers) generated.set(fieldId, answer);
+    }
   }
   return generated;
 }

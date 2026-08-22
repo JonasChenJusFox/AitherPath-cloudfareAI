@@ -1,7 +1,7 @@
 import type { PendingActionService } from "./pendingActions";
 import type { ScheduleMeetingWorkflowParams } from "../workflows/scheduleMeeting";
 import type { ResumeProfile } from "../resume/types";
-import type { JobSummary } from "../jobs/types";
+import type { JobSource, JobSummary } from "../jobs/types";
 import type { PersistedJobEvaluation } from "../jobs/evaluationRecords";
 import type {
   ApplicationPageResult,
@@ -79,6 +79,10 @@ export type AgentToolContext = {
     evaluationId: string
   ) => Promise<{ runId: string; workflowId: string }>;
   startDirectApplicationWorkflow?: (
+    jobUrl: string
+  ) => Promise<{ runId: string; workflowId: string }>;
+  startProviderApplicationWorkflow?: (
+    source: JobSource,
     jobUrl: string
   ) => Promise<{ runId: string; workflowId: string }>;
   getApplicationStatus?: (runId: string) => Promise<{

@@ -1,6 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ApplicantProfile } from "./types";
 import {
+  MAX_BATCH_EVIDENCE_ITEMS,
+  MAX_BATCH_EVIDENCE_PAYLOAD_LENGTH,
+  MAX_BATCH_PROJECT_EVIDENCE_ITEMS,
+  MAX_CONCURRENT_OPEN_ANSWER_BATCHES,
   OPEN_ANSWER_BATCH_SIZE,
   assistedOpenAnswerRequest,
   buildOpenAnswerEvidence,
@@ -199,6 +203,52 @@ describe("open application answer generator", () => {
     ]) {
       expect(serializedUser).not.toContain(forbidden);
     }
+  });
+
+  it("reports numeric model usage without exposing prompt content", async () => {
+    const onUsage = vi.fn();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              status: "completed",
+              usage: {
+                input_tokens: 321,
+                output_tokens: 45,
+                total_tokens: 366
+              },
+              output_text: JSON.stringify({
+                answers: [
+                  {
+                    fieldId: "experience-field",
+                    status: "grounded",
+                    answer:
+                      "I built reliable TypeScript APIs and automated tests.",
+                    evidenceRefs: ["resume:experience:0"]
+                  }
+                ]
+              })
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          )
+      )
+    );
+
+    await generateOpenApplicationAnswers(
+      { OPENAI_API_KEY: "test-key" } as Env,
+      { fields: [field()], profile: profile(), onUsage }
+    );
+
+    expect(onUsage).toHaveBeenCalledOnce();
+    expect(onUsage).toHaveBeenCalledWith({
+      requestCount: 1,
+      inputTokens: 321,
+      outputTokens: 45,
+      totalTokens: 366
+    });
+    expect(JSON.stringify(onUsage.mock.calls)).not.toContain("TypeScript APIs");
   });
 
   it("accepts only grounded, bounded answers with real evidence references", async () => {
@@ -729,7 +779,221 @@ describe("open application answer generator", () => {
     expect(generated.size).toBe(fields.length);
   });
 
-  it.each([429, 503])(
+  it("runs model batches with bounded concurrency to reduce wall-clock delay", async () => {
+    let activeRequests = 0;
+    let maximumActiveRequests = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body)) as {
+          input: Array<{ role: string; content: string }>;
+        };
+        const user = JSON.parse(
+          body.input.find((message) => message.role === "user")?.content || "{}"
+        ) as { fields: Array<{ fieldId: string }> };
+        activeRequests += 1;
+        maximumActiveRequests = Math.max(maximumActiveRequests, activeRequests);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        activeRequests -= 1;
+        return response(
+          user.fields.map((item) => ({
+            fieldId: item.fieldId,
+            status: "grounded",
+            answer: "I built reliable TypeScript APIs and automated tests.",
+            evidenceRefs: ["resume:experience:0"]
+          }))
+        );
+      })
+    );
+    const fields = Array.from(
+      { length: OPEN_ANSWER_BATCH_SIZE * 2 + 1 },
+      (_, index) => field({ fieldId: `parallel-field-${index}` })
+    );
+
+    const generated = await generateOpenApplicationAnswers(
+      { OPENAI_API_KEY: "test-key" } as Env,
+      { fields, profile: profile() }
+    );
+
+    expect(generated.size).toBe(fields.length);
+    expect(maximumActiveRequests).toBe(MAX_CONCURRENT_OPEN_ANSWER_BATCHES);
+  });
+
+  it("selects a separate relevant, bounded evidence set for every question batch", async () => {
+    const applicant = profile();
+    applicant.resume.summary =
+      "Engineer who builds dependable software and collaborates across teams.";
+    applicant.resume.skills = Array.from({ length: 24 }, (_, index) => ({
+      name: `General tool ${index}`,
+      evidence: `Used general tool ${index} in routine delivery work.`
+    }));
+    applicant.resume.projects = [
+      ...Array.from({ length: 12 }, (_, index) => ({
+        name: `Backend platform ${index}`,
+        description:
+          "Built a backend distributed API platform with reliable queue processing.",
+        technologies: ["TypeScript", "SQL"]
+      })),
+      ...Array.from({ length: 12 }, (_, index) => ({
+        name: `Frontend interface ${index}`,
+        description:
+          "Built a frontend user interface with accessible React components.",
+        technologies: ["React", "CSS"]
+      }))
+    ];
+
+    const requestEvidence: Array<
+      Array<{ id: string; kind: string; text: string }>
+    > = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body)) as {
+          input: Array<{ role: string; content: string }>;
+        };
+        const user = JSON.parse(
+          body.input.find((message) => message.role === "user")?.content || "{}"
+        ) as {
+          applicantEvidence: Array<{
+            id: string;
+            kind: string;
+            text: string;
+          }>;
+          fields: Array<{ fieldId: string }>;
+        };
+        requestEvidence.push(user.applicantEvidence);
+        return response(
+          user.fields.map((item) => ({
+            fieldId: item.fieldId,
+            status: "insufficient_evidence",
+            answer: null,
+            evidenceRefs: []
+          }))
+        );
+      })
+    );
+
+    const fields = [
+      ...Array.from({ length: OPEN_ANSWER_BATCH_SIZE }, (_, index) =>
+        field({
+          fieldId: `backend-${index}`,
+          questionText:
+            "Describe a relevant backend project you built and its technical design."
+        })
+      ),
+      ...Array.from({ length: 2 }, (_, index) =>
+        field({
+          fieldId: `frontend-${index}`,
+          questionText:
+            "Describe a relevant frontend project and user interface you built."
+        })
+      )
+    ];
+    await generateOpenApplicationAnswers(
+      { OPENAI_API_KEY: "test-key" } as Env,
+      {
+        fields,
+        profile: applicant,
+        company: "Target Co",
+        jobTitle: "Full Stack Engineer"
+      }
+    );
+
+    expect(requestEvidence).toHaveLength(2);
+    const completeEvidence = new Map(
+      buildOpenAnswerEvidence(applicant).map((item) => [item.id, item.text])
+    );
+    for (const selected of requestEvidence) {
+      expect(selected.length).toBeLessThanOrEqual(MAX_BATCH_EVIDENCE_ITEMS);
+      expect(JSON.stringify(selected).length).toBeLessThanOrEqual(
+        MAX_BATCH_EVIDENCE_PAYLOAD_LENGTH
+      );
+      expect(
+        selected.filter((item) => item.kind === "project").length
+      ).toBeLessThanOrEqual(MAX_BATCH_PROJECT_EVIDENCE_ITEMS);
+      for (const item of selected) {
+        // Selection keeps the safety-filtered evidence intact instead of
+        // rewriting or further truncating it to fit the request budget.
+        expect(item.text).toBe(completeEvidence.get(item.id));
+      }
+    }
+    expect(
+      requestEvidence[0].some((item) => /Backend platform/.test(item.text))
+    ).toBe(true);
+    expect(
+      requestEvidence[1].some((item) => /Frontend interface/.test(item.text))
+    ).toBe(true);
+    expect(requestEvidence[0]).not.toEqual(requestEvidence[1]);
+    expect(JSON.stringify(requestEvidence)).not.toContain(
+      "private@example.com"
+    );
+  });
+
+  it("can select job-relevant evidence that appears after the old global cutoff", async () => {
+    const applicant = profile();
+    applicant.resume.summary = "Engineer focused on dependable systems.";
+    applicant.resume.skills = Array.from({ length: 50 }, (_, index) => ({
+      name: `Unrelated office tool ${index}`,
+      evidence: `Used office workflow ${index}.`
+    }));
+    applicant.resume.projects = [];
+    applicant.resume.experience = [
+      {
+        company: "Infrastructure Lab",
+        title: "Systems Engineer",
+        description:
+          "Built Rust infrastructure for distributed storage and queue processing.",
+        technologies: ["Rust"]
+      }
+    ];
+
+    let selectedEvidence: Array<{ id: string; text: string }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body)) as {
+          input: Array<{ role: string; content: string }>;
+        };
+        const user = JSON.parse(
+          body.input.find((message) => message.role === "user")?.content || "{}"
+        ) as { applicantEvidence: Array<{ id: string; text: string }> };
+        selectedEvidence = user.applicantEvidence;
+        return response([
+          {
+            fieldId: "motivation-field",
+            status: "grounded",
+            answer:
+              "I am interested in applying my Rust infrastructure experience to distributed systems work.",
+            evidenceRefs: ["resume:experience:0"]
+          }
+        ]);
+      })
+    );
+
+    const generated = await generateOpenApplicationAnswers(
+      { OPENAI_API_KEY: "test-key" } as Env,
+      {
+        fields: [
+          field({
+            fieldId: "motivation-field",
+            questionText: "Why do you want to work here?"
+          })
+        ],
+        profile: applicant,
+        jobTitle: "Rust Infrastructure Engineer"
+      }
+    );
+
+    expect(selectedEvidence.map((item) => item.id)).toContain(
+      "resume:experience:0"
+    );
+    expect(JSON.stringify(selectedEvidence).length).toBeLessThanOrEqual(
+      MAX_BATCH_EVIDENCE_PAYLOAD_LENGTH
+    );
+    expect(generated.get("motivation-field")).toMatch(/Rust infrastructure/);
+  });
+
+  it.each([503])(
     "retries transient HTTP %s once within the same timeout budget",
     async (status) => {
       const fetchMock = vi
@@ -759,6 +1023,21 @@ describe("open application answer generator", () => {
       );
     }
   );
+
+  it("does not immediately retry a rate-limited model request", async () => {
+    const fetchMock = vi.fn(
+      async () => new Response("rate limited", { status: 429 })
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const generated = await generateOpenApplicationAnswers(
+      { OPENAI_API_KEY: "test-key" } as Env,
+      { fields: [field()], profile: profile() }
+    );
+
+    expect(generated.size).toBe(0);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
 
   it("retries one network exception and succeeds", async () => {
     const fetchMock = vi
@@ -805,7 +1084,7 @@ describe("open application answer generator", () => {
       {
         implementation: async () =>
           new Response("rate limited", { status: 429 }),
-        calls: 2
+        calls: 1
       },
       {
         implementation: async () => {

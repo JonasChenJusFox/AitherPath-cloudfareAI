@@ -5,6 +5,7 @@ import {
   detectControlKind,
   expectedCheckState,
   matchControlOption,
+  matchGeographicOption,
   matchInstitutionOption,
   normalizeDateValue,
   normalizeOptionText,
@@ -56,6 +57,9 @@ type Browser = Awaited<
 type Page = Awaited<ReturnType<Browser["newPage"]>>;
 
 export const MAX_APPLICATION_RESULT_OPTIONS = 100;
+export const MAX_DISCOVERED_APPLICATION_CONTROLS = 400;
+export const MAX_DISCOVERED_OPTION_PREVIEW = 80;
+const MAX_LIVE_SELECT_OPTIONS = 10_000;
 export const OFFER_DEADLINE_PRESENCE_ANSWER_ID =
   "conditional-offer-deadline-presence";
 
@@ -333,270 +337,350 @@ export async function discoverFormFields(page: Page) {
     .locator(
       'input, textarea, select, button, [role="button"], [role="combobox"], [role="radio"], [role="checkbox"], [role="switch"], [contenteditable="true"]'
     )
-    .evaluateAll((elements) => {
-      const visible = (element: Element) => {
-        const html = element as HTMLElement;
-        const style = window.getComputedStyle(html);
-        const rect = html.getBoundingClientRect();
-        return (
-          style.visibility !== "hidden" &&
-          style.display !== "none" &&
-          rect.width > 0 &&
-          rect.height > 0
-        );
-      };
-      const cssEscape = (value: string) =>
-        value.replace(/([ #;?%&,.+*~':"!^$[\]()=>|/@])/g, "\\$1");
-      return elements
-        .filter(visible)
-        .slice(0, 200)
-        .map((element, index) => {
-          const html = element as HTMLElement & {
-            value?: string;
-            name?: string;
-            type?: string;
-            required?: boolean;
-            autocomplete?: string;
-            maxLength?: number;
-            options?: HTMLOptionsCollection;
-            multiple?: boolean;
-            checked?: boolean;
-            disabled?: boolean;
-            readOnly?: boolean;
-            files?: FileList;
-          };
-          const id = html.id || undefined;
-          const name = html.name || undefined;
-          const role = html.getAttribute("role") || undefined;
-          const ariaControls = html.getAttribute("aria-controls") || undefined;
-          const ariaHasPopup = html.getAttribute("aria-haspopup") || undefined;
-          const staticText = (source: Element | null | undefined) => {
-            if (!source) return "";
-            const clone = source.cloneNode(true) as HTMLElement;
-            clone
-              .querySelectorAll(
-                'input, textarea, select, button, [role="combobox"], [role="listbox"], [contenteditable="true"], [data-aitherpath-dynamic-value]'
-              )
-              .forEach((candidate) => candidate.remove());
-            return (clone.textContent || "").replace(/\s+/g, " ").trim();
-          };
-          const labelled =
-            (id
-              ? document.querySelector(`label[for="${CSS.escape(id)}"]`)
-              : null) || html.closest("label");
-          const siblingLabel =
-            html.previousElementSibling?.matches("label") === true
-              ? html.previousElementSibling
-              : html.nextElementSibling?.matches("label") === true
-                ? html.nextElementSibling
-                : null;
-          const ariaLabelledText = (html.getAttribute("aria-labelledby") || "")
-            .split(/\s+/)
-            .filter(Boolean)
-            .flatMap((reference) => {
-              const source = document.getElementById(reference);
-              // A referenced descendant is normally the trigger's mutable
-              // display value (for example, "3 skills selected").
-              return source && !html.contains(source)
-                ? [staticText(source)]
-                : [];
-            })
-            .filter(Boolean)
-            .join(" ");
-          const mutableDisplayControl =
-            /^(?:combobox|listbox)$/i.test(role || "") ||
-            /^(?:listbox|menu)$/i.test(ariaHasPopup || "") ||
-            html.getAttribute("data-multiselect") === "true" ||
-            html.isContentEditable;
-          const actionLabel =
-            html.tagName === "BUTTON" && !mutableDisplayControl
-              ? html.textContent
-              : html.tagName === "INPUT" &&
-                  /^(?:button|submit)$/i.test(html.type || "")
-                ? html.value
-                : undefined;
-          const applicationQuestion = html.closest(
-            ".application-question.custom-question"
-          );
-          const applicationQuestionPrompt =
-            applicationQuestion?.querySelector(
-              ".application-label.full-width.multiple-select > .text, .application-label > .text"
-            ) || applicationQuestion?.querySelector(".application-label");
-          const heading = html
-            .closest("fieldset, section, form, div")
-            ?.querySelector("legend, h1, h2, h3, h4");
-          const labelledText = staticText(labelled);
-          const siblingLabelText = staticText(siblingLabel);
-          const applicationQuestionPromptText = staticText(
-            applicationQuestionPrompt
-          );
-          const headingText = staticText(heading);
-          const staticLabel =
-            labelledText ||
-            siblingLabelText ||
-            ariaLabelledText ||
-            html.getAttribute("aria-label") ||
-            actionLabel ||
-            undefined;
-          const safeNearbyText = [
-            labelledText,
-            siblingLabelText,
-            ariaLabelledText,
-            headingText
-          ]
-            .filter(Boolean)
-            .filter(
-              (value, position, values) => values.indexOf(value) === position
-            )
-            .join(" ");
-          const idSelector = id ? `#${cssEscape(id)}` : undefined;
-          const nameSelector = name
-            ? `${html.tagName.toLowerCase()}[name="${name.replace(/"/g, '\\"')}"]`
-            : undefined;
-          let locatorHint = idSelector || nameSelector;
-          if (!locatorHint) {
-            const marker =
-              html.getAttribute("data-aitherpath-field") || `control-${index}`;
-            html.setAttribute("data-aitherpath-field", marker);
-            locatorHint = `[data-aitherpath-field="${marker}"]`;
+    .evaluateAll(
+      (elements, limits) => {
+        const visible = (element: Element) => {
+          const html = element as HTMLElement;
+          const style = window.getComputedStyle(html);
+          const rect = html.getBoundingClientRect();
+          const directlyVisible =
+            style.visibility !== "hidden" &&
+            style.display !== "none" &&
+            rect.width > 0 &&
+            rect.height > 0;
+          if (directlyVisible) return true;
+          // Styled ATS controls commonly hide the native checkbox/radio while a
+          // visible label remains interactive. Keep that native control so its
+          // checked state can still be changed and verified deterministically.
+          if (
+            html instanceof HTMLInputElement &&
+            /^(?:checkbox|radio)$/i.test(html.type)
+          ) {
+            const label =
+              (html.id
+                ? document.querySelector(`label[for="${CSS.escape(html.id)}"]`)
+                : null) || html.closest("label");
+            if (label) {
+              const labelStyle = window.getComputedStyle(label as HTMLElement);
+              const labelRect = (label as HTMLElement).getBoundingClientRect();
+              return (
+                labelStyle.visibility !== "hidden" &&
+                labelStyle.display !== "none" &&
+                labelRect.width > 0 &&
+                labelRect.height > 0
+              );
+            }
           }
-          const locatorIndex = Array.from(
-            document.querySelectorAll(locatorHint)
-          ).indexOf(html);
-          const explicitRepeatRoot = html.closest(
-            "[data-aitherpath-repeat-kind], [data-repeatable-item], [data-repeatable-section]"
-          ) as HTMLElement | null;
-          const declaredRepeatKind =
-            html.getAttribute("data-repeatable-add") ||
-            explicitRepeatRoot?.getAttribute("data-repeatable-item") ||
-            explicitRepeatRoot?.getAttribute("data-repeatable-section") ||
-            explicitRepeatRoot?.dataset.aitherpathRepeatKind;
-          const repeatContext = [
-            declaredRepeatKind,
-            explicitRepeatRoot?.id,
-            explicitRepeatRoot?.className,
-            id,
-            name,
-            labelledText,
-            siblingLabelText,
-            headingText,
-            html.getAttribute("data-testid"),
-            html.getAttribute("data-qa"),
-            staticLabel
-          ]
-            .filter(Boolean)
-            .join(" ");
-          const repeatKind = /education|school|college|university/i.test(
-            repeatContext
-          )
-            ? "education"
-            : /experience|employment|work\s*history|employer/i.test(
-                  repeatContext
+          return false;
+        };
+        const cssEscape = (value: string) =>
+          value.replace(/([ #;?%&,.+*~':"!^$[\]()=>|/@])/g, "\\$1");
+        return elements
+          .filter(visible)
+          .slice(0, limits.controlLimit)
+          .map((element, index) => {
+            const html = element as HTMLElement & {
+              value?: string;
+              name?: string;
+              type?: string;
+              required?: boolean;
+              autocomplete?: string;
+              maxLength?: number;
+              options?: HTMLOptionsCollection;
+              multiple?: boolean;
+              checked?: boolean;
+              disabled?: boolean;
+              readOnly?: boolean;
+              files?: FileList;
+              checkValidity?: () => boolean;
+            };
+            const id = html.id || undefined;
+            const name = html.name || undefined;
+            const role = html.getAttribute("role") || undefined;
+            const ariaControls =
+              html.getAttribute("aria-controls") || undefined;
+            const ariaHasPopup =
+              html.getAttribute("aria-haspopup") || undefined;
+            const staticText = (source: Element | null | undefined) => {
+              if (!source) return "";
+              const clone = source.cloneNode(true) as HTMLElement;
+              clone
+                .querySelectorAll(
+                  'input, textarea, select, button, [role="combobox"], [role="listbox"], [contenteditable="true"], [data-aitherpath-dynamic-value]'
                 )
-              ? "experience"
-              : undefined;
-          const repeatItemRoot = repeatKind
-            ? (html.closest(
-                `[data-aitherpath-repeat-item], [data-repeat-item], [data-${repeatKind}-item], [data-repeatable-item="${repeatKind}"]`
-              ) as HTMLElement | null)
-            : null;
-          const indexedRepeatItem = `${name || ""} ${id || ""}`.match(
-            /(?:education|experience|employment)[^\d]*(\d+)/i
-          )?.[1];
-          const declaredRepeatItemIndex =
-            repeatItemRoot?.getAttribute("data-item-index");
-          const repeatItemRef =
-            repeatItemRoot?.getAttribute("data-aitherpath-repeat-item") ||
-            repeatItemRoot?.getAttribute("data-repeat-item") ||
-            (repeatItemRoot
-              ? `${repeatKind}-item-${declaredRepeatItemIndex || index}`
-              : indexedRepeatItem
-                ? `${repeatKind}-item-${indexedRepeatItem}`
-                : undefined);
-          if (repeatItemRoot && repeatItemRef) {
-            repeatItemRoot.setAttribute(
-              "data-aitherpath-repeat-item",
-              repeatItemRef
+                .forEach((candidate) => candidate.remove());
+              return (clone.textContent || "").replace(/\s+/g, " ").trim();
+            };
+            const labelled =
+              (id
+                ? document.querySelector(`label[for="${CSS.escape(id)}"]`)
+                : null) || html.closest("label");
+            const siblingLabel =
+              html.previousElementSibling?.matches("label") === true
+                ? html.previousElementSibling
+                : html.nextElementSibling?.matches("label") === true
+                  ? html.nextElementSibling
+                  : null;
+            const ariaLabelledText = (
+              html.getAttribute("aria-labelledby") || ""
+            )
+              .split(/\s+/)
+              .filter(Boolean)
+              .flatMap((reference) => {
+                const source = document.getElementById(reference);
+                // A referenced descendant is normally the trigger's mutable
+                // display value (for example, "3 skills selected").
+                return source && !html.contains(source)
+                  ? [staticText(source)]
+                  : [];
+              })
+              .filter(Boolean)
+              .join(" ");
+            const mutableDisplayControl =
+              /^(?:combobox|listbox)$/i.test(role || "") ||
+              /^(?:listbox|menu)$/i.test(ariaHasPopup || "") ||
+              html.getAttribute("data-multiselect") === "true" ||
+              html.isContentEditable;
+            const actionLabel =
+              html.tagName === "BUTTON" && !mutableDisplayControl
+                ? html.textContent
+                : html.tagName === "INPUT" &&
+                    /^(?:button|submit)$/i.test(html.type || "")
+                  ? html.value
+                  : undefined;
+            const applicationQuestion = html.closest(
+              ".application-question.custom-question"
             );
-          }
-          const controlledElement = ariaControls
-            ? document.getElementById(ariaControls)
-            : null;
-          const isMultiSelect =
-            Boolean(html.multiple) ||
-            html.getAttribute("data-multiselect") === "true" ||
-            controlledElement?.getAttribute("aria-multiselectable") === "true";
-          const optionDetails = html.options
-            ? Array.from(html.options).map((option) => ({
-                label: option.textContent || "",
-                value: option.value,
-                selected: option.selected,
-                disabled: option.disabled
-              }))
-            : undefined;
-          return {
-            tag: html.tagName.toLowerCase(),
-            role,
-            type: html.type || undefined,
-            name,
-            id,
-            label: staticLabel,
-            ariaLabel: html.getAttribute("aria-label") || undefined,
-            placeholder: html.getAttribute("placeholder") || undefined,
-            autocomplete: html.autocomplete || undefined,
-            maxLength:
-              typeof html.maxLength === "number" && html.maxLength > 0
-                ? html.maxLength
+            const applicationQuestionPrompt =
+              applicationQuestion?.querySelector(
+                ".application-label.full-width.multiple-select > .text, .application-label > .text"
+              ) || applicationQuestion?.querySelector(".application-label");
+            const heading = html
+              .closest("fieldset, section, form, div")
+              ?.querySelector("legend, h1, h2, h3, h4");
+            const labelledText = staticText(labelled);
+            const siblingLabelText = staticText(siblingLabel);
+            const applicationQuestionPromptText = staticText(
+              applicationQuestionPrompt
+            );
+            const groupSelector =
+              'fieldset, [role="group"], [role="radiogroup"], [data-question], [data-question-id], .application-question, .custom-question, .form-group, .question, .application-field';
+            const semanticGroup = html.closest(groupSelector);
+            const genericPrompt = semanticGroup?.querySelector(
+              "legend, [data-question-label], .question-label, .field-label, .application-label > .text, .application-label, h1, h2, h3, h4"
+            );
+            const genericPromptText = staticText(genericPrompt);
+            const questionText =
+              applicationQuestionPromptText ||
+              (genericPromptText && genericPromptText !== labelledText
+                ? genericPromptText
+                : "");
+            const groupId = (() => {
+              if (!semanticGroup) return undefined;
+              const explicit =
+                semanticGroup.getAttribute("data-question-id") ||
+                semanticGroup.getAttribute("data-question") ||
+                semanticGroup.id ||
+                semanticGroup.getAttribute("name");
+              if (explicit) return `group-${explicit}`;
+              const groups = Array.from(
+                document.querySelectorAll(groupSelector)
+              );
+              const groupIndex = groups.indexOf(semanticGroup);
+              return groupIndex >= 0 ? `group-${groupIndex}` : undefined;
+            })();
+            const headingText = staticText(heading);
+            const staticLabel =
+              labelledText ||
+              siblingLabelText ||
+              ariaLabelledText ||
+              html.getAttribute("aria-label") ||
+              actionLabel ||
+              undefined;
+            const safeNearbyText = [
+              labelledText,
+              siblingLabelText,
+              ariaLabelledText,
+              headingText
+            ]
+              .filter(Boolean)
+              .filter(
+                (value, position, values) => values.indexOf(value) === position
+              )
+              .join(" ");
+            const idSelector = id ? `#${cssEscape(id)}` : undefined;
+            const nameSelector = name
+              ? `${html.tagName.toLowerCase()}[name="${name.replace(/"/g, '\\"')}"]`
+              : undefined;
+            let locatorHint = idSelector || nameSelector;
+            if (!locatorHint) {
+              const marker =
+                html.getAttribute("data-aitherpath-field") ||
+                `control-${index}`;
+              html.setAttribute("data-aitherpath-field", marker);
+              locatorHint = `[data-aitherpath-field="${marker}"]`;
+            }
+            const locatorIndex = Array.from(
+              document.querySelectorAll(locatorHint)
+            ).indexOf(html);
+            const explicitRepeatRoot = html.closest(
+              "[data-aitherpath-repeat-kind], [data-repeatable-item], [data-repeatable-section]"
+            ) as HTMLElement | null;
+            const declaredRepeatKind =
+              html.getAttribute("data-repeatable-add") ||
+              explicitRepeatRoot?.getAttribute("data-repeatable-item") ||
+              explicitRepeatRoot?.getAttribute("data-repeatable-section") ||
+              explicitRepeatRoot?.dataset.aitherpathRepeatKind;
+            const repeatContext = [
+              declaredRepeatKind,
+              explicitRepeatRoot?.id,
+              explicitRepeatRoot?.className,
+              id,
+              name,
+              labelledText,
+              siblingLabelText,
+              headingText,
+              html.getAttribute("data-testid"),
+              html.getAttribute("data-qa"),
+              staticLabel
+            ]
+              .filter(Boolean)
+              .join(" ");
+            const repeatKind = /education|school|college|university/i.test(
+              repeatContext
+            )
+              ? "education"
+              : /experience|employment|work\s*history|employer/i.test(
+                    repeatContext
+                  )
+                ? "experience"
+                : undefined;
+            const repeatItemRoot = repeatKind
+              ? (html.closest(
+                  `[data-aitherpath-repeat-item], [data-repeat-item], [data-${repeatKind}-item], [data-repeatable-item="${repeatKind}"]`
+                ) as HTMLElement | null)
+              : null;
+            const indexedRepeatItem = `${name || ""} ${id || ""}`.match(
+              /(?:education|experience|employment)[^\d]*(\d+)/i
+            )?.[1];
+            const declaredRepeatItemIndex =
+              repeatItemRoot?.getAttribute("data-item-index");
+            const repeatItemRef =
+              repeatItemRoot?.getAttribute("data-aitherpath-repeat-item") ||
+              repeatItemRoot?.getAttribute("data-repeat-item") ||
+              (repeatItemRoot
+                ? `${repeatKind}-item-${declaredRepeatItemIndex || index}`
+                : indexedRepeatItem
+                  ? `${repeatKind}-item-${indexedRepeatItem}`
+                  : undefined);
+            if (repeatItemRoot && repeatItemRef) {
+              repeatItemRoot.setAttribute(
+                "data-aitherpath-repeat-item",
+                repeatItemRef
+              );
+            }
+            const controlledElement = ariaControls
+              ? document.getElementById(ariaControls)
+              : null;
+            const isMultiSelect =
+              Boolean(html.multiple) ||
+              html.getAttribute("data-multiselect") === "true" ||
+              controlledElement?.getAttribute("aria-multiselectable") ===
+                "true";
+            const optionCount = html.options?.length;
+            const optionDetails = html.options
+              ? Array.from(html.options)
+                  .slice(0, limits.optionPreviewLimit)
+                  .map((option) => ({
+                    label: option.textContent || "",
+                    value: option.value,
+                    selected: option.selected,
+                    disabled: option.disabled
+                  }))
+              : undefined;
+            return {
+              tag: html.tagName.toLowerCase(),
+              role,
+              type: html.type || undefined,
+              name,
+              id,
+              label: staticLabel,
+              ariaLabel: html.getAttribute("aria-label") || undefined,
+              placeholder: html.getAttribute("placeholder") || undefined,
+              autocomplete: html.autocomplete || undefined,
+              maxLength:
+                typeof html.maxLength === "number" && html.maxLength > 0
+                  ? html.maxLength
+                  : undefined,
+              required:
+                Boolean(html.required) ||
+                html.getAttribute("aria-required") === "true",
+              optionDetails,
+              multiple:
+                isMultiSelect ||
+                html.getAttribute("aria-multiselectable") === "true",
+              checked:
+                typeof html.checked === "boolean"
+                  ? html.checked
+                  : html.getAttribute("aria-checked") === "true",
+              disabled:
+                Boolean(html.disabled) ||
+                html.getAttribute("aria-disabled") === "true",
+              readOnly:
+                Boolean(html.readOnly) ||
+                html.getAttribute("aria-readonly") === "true",
+              ariaExpanded: html.hasAttribute("aria-expanded")
+                ? html.getAttribute("aria-expanded") === "true"
                 : undefined,
-            required:
-              Boolean(html.required) ||
-              html.getAttribute("aria-required") === "true",
-            options: optionDetails?.map((option) => option.label),
-            optionDetails,
-            multiple:
-              isMultiSelect ||
-              html.getAttribute("aria-multiselectable") === "true",
-            checked:
-              typeof html.checked === "boolean"
-                ? html.checked
-                : html.getAttribute("aria-checked") === "true",
-            disabled:
-              Boolean(html.disabled) ||
-              html.getAttribute("aria-disabled") === "true",
-            readOnly:
-              Boolean(html.readOnly) ||
-              html.getAttribute("aria-readonly") === "true",
-            ariaExpanded: html.hasAttribute("aria-expanded")
-              ? html.getAttribute("aria-expanded") === "true"
-              : undefined,
-            ariaControls,
-            ariaHasPopup,
-            ariaInvalid:
-              html.getAttribute("aria-invalid") === "true" || undefined,
-            contentEditable: html.isContentEditable,
-            selectedValues: optionDetails
-              ?.filter((option) => option.selected)
-              .map((option) => option.label),
-            sectionHeading: headingText || undefined,
-            questionText: applicationQuestionPromptText || undefined,
-            // Parent text can contain answers from sibling controls. Retain
-            // only associated, value-free semantic text.
-            nearbyText: safeNearbyText || undefined,
-            currentValue: html.value || undefined,
-            locatorHint,
-            locatorIndex: Math.max(0, locatorIndex),
-            repeatKind,
-            repeatItemRef,
-            repeatItemIndex:
-              declaredRepeatItemIndex !== undefined &&
-              declaredRepeatItemIndex !== null &&
-              Number.isInteger(Number(declaredRepeatItemIndex))
-                ? Number(declaredRepeatItemIndex)
+              ariaControls,
+              ariaHasPopup,
+              ariaInvalid:
+                html.getAttribute("aria-invalid") === "true" ||
+                (typeof html.checkValidity === "function" &&
+                  Boolean(
+                    /^(?:checkbox|radio)$/i.test(html.type || "")
+                      ? html.checked
+                      : html.value?.trim()
+                  ) &&
+                  !html.checkValidity()) ||
+                undefined,
+              contentEditable: html.isContentEditable,
+              selectedValues: html.options
+                ? Array.from(html.options)
+                    .filter((option) => option.selected)
+                    .slice(0, 50)
+                    .map((option) => option.textContent || option.value)
                 : undefined,
-            repeatSectionId: repeatKind ? `repeat-${repeatKind}` : undefined
-          };
-        });
-    });
+              optionCount,
+              optionsTruncated:
+                typeof optionCount === "number" &&
+                optionCount > limits.optionPreviewLimit,
+              sectionHeading: headingText || undefined,
+              groupId,
+              questionText: questionText || undefined,
+              // Parent text can contain answers from sibling controls. Retain
+              // only associated, value-free semantic text.
+              nearbyText: safeNearbyText || undefined,
+              currentValue: html.value || undefined,
+              locatorHint,
+              locatorIndex: Math.max(0, locatorIndex),
+              repeatKind,
+              repeatItemRef,
+              repeatItemIndex:
+                declaredRepeatItemIndex !== undefined &&
+                declaredRepeatItemIndex !== null &&
+                Number.isInteger(Number(declaredRepeatItemIndex))
+                  ? Number(declaredRepeatItemIndex)
+                  : undefined,
+              repeatSectionId: repeatKind ? `repeat-${repeatKind}` : undefined
+            };
+          });
+      },
+      {
+        controlLimit: MAX_DISCOVERED_APPLICATION_CONTROLS,
+        optionPreviewLimit: MAX_DISCOVERED_OPTION_PREVIEW
+      }
+    );
 
   const occurrences = new Map<string, number>();
   const repeatOccurrences = new Map<string, number>();
@@ -617,6 +701,9 @@ export async function discoverFormFields(page: Page) {
           : ["input", "textarea", "select", "button"].includes(field.tag)
             ? (field.tag as FormFieldDescriptor["tag"])
             : ("other" as const);
+    const optionDetails = field.optionDetails
+      ?.map((option) => ({ ...option, label: clean(option.label) }))
+      .filter((option) => Boolean(option.label));
     const descriptor = {
       ...field,
       tag: normalizedTag,
@@ -625,12 +712,11 @@ export async function discoverFormFields(page: Page) {
       ariaLabel: clean(field.ariaLabel),
       placeholder: clean(field.placeholder),
       sectionHeading: clean(field.sectionHeading),
+      groupId: clean(field.groupId),
       questionText: clean(field.questionText),
       nearbyText: clean(field.nearbyText),
-      options: field.options?.map(clean).filter(Boolean),
-      optionDetails: field.optionDetails
-        ?.map((option) => ({ ...option, label: clean(option.label) }))
-        .filter((option) => Boolean(option.label))
+      options: optionDetails?.map((option) => option.label),
+      optionDetails
     };
     const controlKind = descriptorControlKind(descriptor);
     const baseId = stableFieldId(descriptor);
@@ -746,7 +832,8 @@ function nativeRadioGroupKey(field: FormFieldDescriptor) {
   if (!isPromptBoundNativeRadio(field)) {
     return undefined;
   }
-  const controlIdentity = clean(field.name) || clean(field.locatorHint);
+  const controlIdentity =
+    clean(field.name) || clean(field.groupId) || clean(field.locatorHint);
   const questionIdentity = [field.sectionHeading, field.questionText]
     .map((value) => clean(value))
     .filter(Boolean)
@@ -782,7 +869,8 @@ export function requiresCurrentRunConditionalAnswer(
 
 function conditionalDateCheckboxGroupKey(field: FormFieldDescriptor) {
   if (!requiresCurrentRunConditionalAnswer(field)) return undefined;
-  const controlIdentity = clean(field.name) || clean(field.questionText);
+  const controlIdentity =
+    clean(field.name) || clean(field.groupId) || clean(field.questionText);
   const questionIdentity = clean(field.questionText)
     .normalize("NFKC")
     .toLowerCase();
@@ -815,8 +903,9 @@ function nativeCheckboxGroupKey(field: FormFieldDescriptor) {
     /\b(?:check\s+all|select\s+all|pick\s+\d|select\s+\d|choose\s+\d|preferred\b.*\bproducts?)\b/i.test(
       questionIdentity
     );
-  return questionIdentity && (groupedName || groupedPrompt)
-    ? questionIdentity
+  const groupIdentity = clean(field.name) || clean(field.groupId);
+  return questionIdentity && groupIdentity && (groupedName || groupedPrompt)
+    ? `${groupIdentity}\n${questionIdentity}`
     : undefined;
 }
 
@@ -1087,10 +1176,101 @@ export function shouldApplyResolvedField(
   );
 }
 
+function normalizedControlText(value?: string) {
+  return clean(value).normalize("NFKC").toLowerCase();
+}
+
+/** Avoid repeating verified mutations when a durable workflow re-observes. */
+export function resolvedFieldNeedsMutation(field: ResolvedField) {
+  if (!shouldApplyResolvedField(field)) return false;
+  const descriptor = field.descriptor;
+  const kind = descriptor.controlKind || descriptorControlKind(descriptor);
+  if (kind === "checkbox" || kind === "radio") {
+    const expected = expectedCheckStateForField(kind, descriptor, field.value);
+    return expected.checked === null || descriptor.checked !== expected.checked;
+  }
+  if (kind === "native_select" || kind === "combobox") {
+    const selected = (descriptor.selectedValues || [])
+      .map((value) => clean(value))
+      .filter(Boolean);
+    if (selected.length > 0) {
+      const selectedOptions = selected.map((label) => ({ label }));
+      const match =
+        field.mapping.canonicalKey === "education.school"
+          ? matchInstitutionOption(field.value, selectedOptions)
+          : field.mapping.canonicalKey === "contact.country"
+            ? matchGeographicOption(field.value, selectedOptions, "country")
+            : field.mapping.canonicalKey === "contact.region"
+              ? matchGeographicOption(field.value, selectedOptions, "region")
+              : matchControlOption(field.value, selectedOptions);
+      if (match.option && !match.ambiguous) return false;
+    }
+  }
+  if (kind === "native_multiselect" || kind === "multiselect") {
+    const selected = (descriptor.selectedValues || [])
+      .map(normalizedControlText)
+      .filter(Boolean)
+      .sort();
+    const requested = parseMultiSelectValues(
+      field.value,
+      descriptor.options || []
+    )
+      .map(normalizedControlText)
+      .filter(Boolean)
+      .sort();
+    if (
+      requested.length > 0 &&
+      requested.length === selected.length &&
+      requested.every((value, index) => value === selected[index])
+    ) {
+      return false;
+    }
+  }
+  if (
+    kind === "text" ||
+    kind === "textarea" ||
+    kind === "date" ||
+    kind === "combobox"
+  ) {
+    if (
+      normalizedControlText(descriptor.currentValue) ===
+      normalizedControlText(field.value)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function descriptorHasObservedValue(field: FormFieldDescriptor) {
+  const kind = field.controlKind || descriptorControlKind(field);
+  if (kind === "checkbox" || kind === "radio") return field.checked === true;
+  if (kind === "native_select" || kind === "native_multiselect") {
+    return Boolean(
+      field.selectedValues?.some(
+        (value) =>
+          clean(value) &&
+          !/^(?:choose|select|click here|please select)\b/i.test(clean(value))
+      )
+    );
+  }
+  return Boolean(clean(field.currentValue));
+}
+
+/** Ask for a correction only while the rejected live value is still the target. */
+export function shouldRequestSiteRejectedCorrection(field: ResolvedField) {
+  return Boolean(
+    field.descriptor.ariaInvalid &&
+    descriptorHasObservedValue(field.descriptor) &&
+    !resolvedFieldNeedsMutation(field)
+  );
+}
+
 export function waitingFieldFor(
   field: ResolvedField,
   fillFailed = false
 ): ApplicationWaitingField | null {
+  if (field.descriptor.disabled || field.descriptor.readOnly) return null;
   if (!fillFailed && hasExplicitVerifiedValue(field)) {
     return null;
   }
@@ -1106,16 +1286,21 @@ export function waitingFieldFor(
   if (!shouldPause) return null;
 
   const hasLargeOptionSet =
-    (field.descriptor.options?.length || 0) > MAX_APPLICATION_RESULT_OPTIONS;
-  const baseReason = fillFailed
-    ? "The required field could not be filled automatically."
-    : field.mapping.sensitive
-      ? "This sensitive answer requires user confirmation."
-      : isCustomScreeningField(field)
-        ? "This custom screening question needs your own answer."
-        : field.value
-          ? "The semantic mapping needs user confirmation."
-          : "No verified profile value is available.";
+    field.descriptor.optionsTruncated === true ||
+    (field.descriptor.optionCount || field.descriptor.options?.length || 0) >
+      MAX_APPLICATION_RESULT_OPTIONS;
+  const baseReason =
+    fillFailed && field.descriptor.ariaInvalid
+      ? "The application rejected the saved value. Review and correct it."
+      : fillFailed
+        ? "The field could not be filled automatically."
+        : field.mapping.sensitive
+          ? "This sensitive answer requires user confirmation."
+          : isCustomScreeningField(field)
+            ? "This custom screening question needs your own answer."
+            : field.value
+              ? "The semantic mapping needs user confirmation."
+              : "No verified profile value is available.";
   return {
     fieldId: field.descriptor.fieldId,
     label:
@@ -1449,16 +1634,39 @@ function operationKindForControl(
   return "fill";
 }
 
-function controlFailureCode(error: unknown) {
+export function controlFailureCode(error: unknown) {
   const message = error instanceof Error ? error.message : String(error);
   if (/disabled|read-only/i.test(message)) return "CONTROL_NOT_INTERACTABLE";
   if (/resume pdf|resume file/i.test(message)) return "RESUME_FILE_UNAVAILABLE";
+  if (
+    /timeout|timed out|detached|stale|execution context|navigation|target closed|intercept|not attached|not visible|not stable/i.test(
+      message
+    )
+  ) {
+    return "CONTROL_INTERACTION_FAILED";
+  }
   if (/option|dropdown/i.test(message)) return "OPTION_MATCH_FAILED";
   if (/date needs|precision|ambiguous/i.test(message))
     return "DATE_VALUE_INVALID";
   if (/expected|did not|verification/i.test(message))
     return "CONTROL_VERIFICATION_FAILED";
-  return "CONTROL_INTERACTION_FAILED";
+  return "CONTROL_UNSUPPORTED";
+}
+
+/** Only failures that can plausibly succeed on a fresh DOM scan should retry. */
+export function shouldRetryControlFailure(failureCode?: string) {
+  return (
+    failureCode === "CONTROL_VERIFICATION_FAILED" ||
+    failureCode === "CONTROL_INTERACTION_FAILED"
+  );
+}
+
+export function shouldRequireControlTakeover(failureCode?: string) {
+  return (
+    failureCode === "CONTROL_NOT_INTERACTABLE" ||
+    failureCode === "RESUME_FILE_UNAVAILABLE" ||
+    failureCode === "CONTROL_UNSUPPORTED"
+  );
 }
 
 function failedControlOperation(
@@ -1741,7 +1949,10 @@ async function inspectHumanChallenge(page: Page) {
       "#cf-chl-widget"
     ];
     return {
-      bodyText: (body as HTMLElement).innerText.slice(0, 100_000),
+      // Challenge copy and ATS markers occur near the page shell. Returning a
+      // bounded prefix avoids transferring an entire long application form on
+      // every observe/action cycle.
+      bodyText: (body as HTMLElement).innerText.slice(0, 12_000),
       title: document.title,
       url: window.location.href,
       iframeSources: Array.from(document.querySelectorAll("iframe"))
@@ -1851,8 +2062,25 @@ async function fillLocator(
       )
     };
   } else if (kind === "native_select" || kind === "native_multiselect") {
-    const optionDetails: FormOptionDescriptor[] =
-      field.optionDetails || (field.options || []).map((label) => ({ label }));
+    // Discovery carries only a small preview for very large school/country
+    // selects. Fetch the complete list once, and only when this field actually
+    // has a value to apply, instead of serializing thousands of options during
+    // every page scan.
+    const optionDetails: FormOptionDescriptor[] = field.optionsTruncated
+      ? await locator.evaluate(
+          (element, optionLimit) =>
+            Array.from((element as unknown as HTMLSelectElement).options)
+              .slice(0, optionLimit)
+              .map((option) => ({
+                label: option.textContent || option.value,
+                value: option.value,
+                selected: option.selected,
+                disabled: option.disabled
+              })),
+          MAX_LIVE_SELECT_OPTIONS
+        )
+      : field.optionDetails ||
+        (field.options || []).map((label) => ({ label }));
     const requested =
       kind === "native_multiselect"
         ? parseMultiSelectValues(value, optionDetails)
@@ -1860,7 +2088,11 @@ async function fillLocator(
     const matches = requested.map((item) =>
       canonicalKey === "education.school"
         ? matchInstitutionOption(item, optionDetails)
-        : matchControlOption(item, optionDetails)
+        : canonicalKey === "contact.country"
+          ? matchGeographicOption(item, optionDetails, "country")
+          : canonicalKey === "contact.region"
+            ? matchGeographicOption(item, optionDetails, "region")
+            : matchControlOption(item, optionDetails)
     );
     if (
       canonicalKey === "education.school" &&
@@ -2172,6 +2404,7 @@ export function structuralFingerprintFields(fields: FormFieldDescriptor[]) {
     field.repeatIndex,
     field.repeatItemRef,
     field.repeatSectionId,
+    field.groupId,
     // Keep the control's stable field ID independent from shared prompt text,
     // but bind a state-changing approval to the actual semantic question the
     // user reviewed. Case/Unicode/whitespace-only presentation changes do not
@@ -2329,6 +2562,7 @@ export async function processApplicationPage(
   env: Env,
   input: BrowserStepInput
 ): Promise<ApplicationPageResult & { browserSessionId: string }> {
+  const processStartedAt = Date.now();
   const { browser, connectedExisting } = await launchOrConnect(
     env,
     input.browserSessionId,
@@ -2375,6 +2609,17 @@ export async function processApplicationPage(
         operations: [],
         nextAction: { kind: "none" },
         waitingFields,
+        analysis: {
+          durationMs: Math.max(0, Date.now() - processStartedAt),
+          discoveredControls: 0,
+          liveOptions: 0,
+          transferredOptions: 0,
+          profileResolvedFields: 0,
+          generatedResolvedFields: 0,
+          reusedResolvedFields: 0,
+          skippedUnchangedFields: 0,
+          waitingFields: waitingFields.length
+        },
         interruption: {
           kind: "human_verification",
           reason: challenge.detection.reason,
@@ -2384,6 +2629,9 @@ export async function processApplicationPage(
       };
     }
     const descriptors = await discoverFormFields(page);
+    const descriptorById = new Map(
+      descriptors.map((descriptor) => [descriptor.fieldId, descriptor])
+    );
     // Deterministic ATS/profile rules cover all values that are safe to fill.
     // An LLM mapping pass adds substantial latency on every DOM rescan and
     // cannot make an unknown custom question safe, so keep it off the hot path.
@@ -2402,11 +2650,24 @@ export async function processApplicationPage(
       // falls through to Human-in-the-Loop.
       const retrievalMappings = mappings
         .filter((mapping) => {
-          const descriptor = descriptors.find(
-            (field) => field.fieldId === mapping.fieldId
-          );
+          const descriptor = descriptorById.get(mapping.fieldId);
           if (!descriptor) return false;
           if (requiresCurrentRunConditionalAnswer(descriptor)) return false;
+          const generatedField = { descriptor, mapping } as ResolvedField;
+          if (
+            generatedNativeCheckboxGroupAnswerValue(
+              input.generatedAnswers,
+              input.pageIndex,
+              descriptor
+            ) ||
+            generatedOpenAnswerValue(
+              input.generatedAnswers,
+              input.pageIndex,
+              generatedField
+            )
+          ) {
+            return false;
+          }
           return (
             !languageMatrixTarget(descriptor) &&
             !currentRunAnswerForDescriptor(descriptor, answers) &&
@@ -2421,9 +2682,7 @@ export async function processApplicationPage(
         .slice(0, 10);
       const retrievalQuestions = retrievalMappings
         .flatMap((mapping) => {
-          const descriptor = descriptors.find(
-            (field) => field.fieldId === mapping.fieldId
-          );
+          const descriptor = descriptorById.get(mapping.fieldId);
           const question = descriptor
             ? applicationQuestionText(descriptor)
             : "";
@@ -2473,9 +2732,7 @@ export async function processApplicationPage(
       }
     }
     const unresolvedRadioFields: ResolvedField[] = mappings.map((mapping) => {
-      const descriptor = descriptors.find(
-        (field) => field.fieldId === mapping.fieldId
-      )!;
+      const descriptor = descriptorById.get(mapping.fieldId)!;
       const currentAnswer = currentRunAnswerForDescriptor(descriptor, answers);
       const currentRunOnly = requiresCurrentRunConditionalAnswer(descriptor);
       const reusableAnswer =
@@ -2557,8 +2814,26 @@ export async function processApplicationPage(
     const errors: string[] = [];
     const operations: ApplicationOperation[] = [];
     const fillFailures = new Set<string>();
+    const retryableFillFailures = new Set<string>();
+    const takeoverFillFailures = new Set<string>();
+    const siteRejectedFields = new Set<string>();
+    let skippedUnchangedFields = 0;
     for (const field of resolvedFieldsInFillOrder(fields)) {
       if (!shouldApplyResolvedField(field)) continue;
+      if (field.descriptor.disabled || field.descriptor.readOnly) {
+        skippedUnchangedFields += 1;
+        continue;
+      }
+      if (shouldRequestSiteRejectedCorrection(field)) {
+        // Reapplying the same rejected value creates a retry loop. Preserve the
+        // live value for review and ask for a correction instead.
+        siteRejectedFields.add(field.descriptor.fieldId);
+        continue;
+      }
+      if (!resolvedFieldNeedsMutation(field)) {
+        skippedUnchangedFields += 1;
+        continue;
+      }
       const startedAt = Date.now();
       try {
         operations.push(
@@ -2573,11 +2848,20 @@ export async function processApplicationPage(
         );
         filled += 1;
       } catch (error) {
-        operations.push(
-          failedControlOperation(field.descriptor, startedAt, error)
+        const failedOperation = failedControlOperation(
+          field.descriptor,
+          startedAt,
+          error
         );
-        if (field.descriptor.required) {
-          fillFailures.add(field.descriptor.fieldId);
+        operations.push(failedOperation);
+        // Script-validated checkbox groups are frequently not marked with the
+        // native required attribute. Every verified mutation failure matters.
+        fillFailures.add(field.descriptor.fieldId);
+        if (shouldRetryControlFailure(failedOperation.failureCode)) {
+          retryableFillFailures.add(field.descriptor.fieldId);
+        }
+        if (shouldRequireControlTakeover(failedOperation.failureCode)) {
+          takeoverFillFailures.add(field.descriptor.fieldId);
         }
         errors.push(
           `${fieldLabel(field.descriptor)}: ${
@@ -2587,27 +2871,35 @@ export async function processApplicationPage(
       }
     }
 
-    const confirmedRequiredFillFailures = fields.filter(
+    const confirmedFillFailures = fields.filter(
       (field) =>
-        field.descriptor.required &&
-        fillFailures.has(field.descriptor.fieldId) &&
+        retryableFillFailures.has(field.descriptor.fieldId) &&
         hasExplicitVerifiedValue(field)
     );
-    if (confirmedRequiredFillFailures.length > 0) {
+    if (confirmedFillFailures.length > 0) {
       throw new ApiError(
         "APPLICATION_ERROR",
-        "A user-confirmed required answer could not be applied to the live form. Retry will re-scan the control without asking for the same answer again.",
+        "A verified answer could not be applied to the live form. Retry will re-scan the control without asking for the same answer again.",
         409
       );
     }
 
     let currentFingerprint = await fingerprint(page, descriptors);
-    const waitingFields = waitingFieldsForResolvedFields(fields, fillFailures);
+    const waitingFailureIds = new Set([...fillFailures, ...siteRejectedFields]);
+    const waitingFields = waitingFieldsForResolvedFields(
+      fields,
+      waitingFailureIds
+    );
     const interruption = waitingFields.length
       ? {
-          kind: "questions" as const,
+          kind:
+            takeoverFillFailures.size > 0
+              ? ("human_verification" as const)
+              : ("questions" as const),
           reason:
-            "One or more application questions require a verified user answer.",
+            takeoverFillFailures.size > 0
+              ? "One or more application controls require review in Live View."
+              : "One or more application questions require a verified user answer.",
           fields: waitingFields
         }
       : undefined;
@@ -2783,10 +3075,10 @@ export async function processApplicationPage(
           0,
           MAX_APPLICATION_RESULT_OPTIONS
         ),
-        optionDetails: field.descriptor.optionDetails?.slice(
-          0,
-          MAX_APPLICATION_RESULT_OPTIONS
-        )
+        // Full option metadata is needed only inside this browser invocation.
+        // Persisting it duplicates the user-facing labels and adds no resume
+        // or retry value; the next action always re-scans the live control.
+        optionDetails: undefined
       }
     }));
     return {
@@ -2800,6 +3092,32 @@ export async function processApplicationPage(
       filled,
       errors,
       operations,
+      analysis: {
+        durationMs: Math.max(0, Date.now() - processStartedAt),
+        discoveredControls: descriptors.length,
+        liveOptions: descriptors.reduce(
+          (total, descriptor) =>
+            total +
+            (descriptor.optionCount || descriptor.optionDetails?.length || 0),
+          0
+        ),
+        transferredOptions: descriptors.reduce(
+          (total, descriptor) =>
+            total + (descriptor.optionDetails?.length || 0),
+          0
+        ),
+        profileResolvedFields: fields.filter(
+          (field) => field.mapping.valueSource === "profile"
+        ).length,
+        generatedResolvedFields: fields.filter(
+          (field) => field.mapping.valueSource === "generated"
+        ).length,
+        reusedResolvedFields: fields.filter(
+          (field) => field.mapping.valueSource === "saved_answer"
+        ).length,
+        skippedUnchangedFields,
+        waitingFields: waitingFields.length
+      },
       nextAction: actionAtClick,
       waitingFields,
       interruption,

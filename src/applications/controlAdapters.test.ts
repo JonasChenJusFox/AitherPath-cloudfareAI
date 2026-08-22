@@ -4,6 +4,7 @@ import {
   detectControlKind,
   expectedCheckState,
   matchControlOption,
+  matchGeographicOption,
   matchInstitutionOption,
   normalizeDateValue,
   normalizeOptionText,
@@ -103,6 +104,29 @@ describe("application control adapters", () => {
           "Canada"
         ]).option
       ).toBeNull();
+    });
+
+    it("matches common country and region abbreviations deterministically", () => {
+      expect(
+        matchGeographicOption(
+          "USA",
+          [
+            { label: "Canada", value: "CA" },
+            { label: "United States", value: "US" }
+          ],
+          "country"
+        )
+      ).toMatchObject({
+        index: 1,
+        strategy: "geographic-alias",
+        ambiguous: false
+      });
+      expect(
+        matchGeographicOption("NY", ["New Jersey", "New York"], "region")
+      ).toMatchObject({ index: 1, strategy: "geographic-alias" });
+      expect(
+        matchGeographicOption("CA", ["Canada", "California"], "country")
+      ).toMatchObject({ index: 0, strategy: "geographic-alias" });
     });
 
     it("matches a resume school with a campus or faculty suffix", () => {

@@ -1,4 +1,5 @@
 import { ApiError } from "../../utils/api";
+import { parseJobPostingUrl, PostingResolutionError } from "../postingResolver";
 import type { JobSearchInput, JobSummary } from "../types";
 
 async function browserRuntime() {
@@ -254,6 +255,200 @@ export async function listLinkedInBrowserSessions(env: Env) {
   return sessions(env.BROWSER);
 }
 
+async function connectLinkedInBrowserRun(env: Env, sessionId: string) {
+  const { chromium, endpointURLString, connect } = await browserRuntime();
+  let browser: Awaited<ReturnType<typeof connect>> | undefined;
+  let lastError: unknown;
+  // Live View can briefly retain the WebSocket after the user closes it.
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    try {
+      const endpoint = new URL(endpointURLString(env.BROWSER, { sessionId }));
+      endpoint.searchParams.set("browser_session", sessionId);
+      browser = await chromium.connectOverCDP(endpoint.toString());
+      break;
+    } catch (error) {
+      lastError = error;
+      const message = error instanceof Error ? error.message : String(error);
+      if (
+        !/accept|websocket|connection|browser/i.test(message) ||
+        attempt === 5
+      ) {
+        throw new ApiError(
+          "JOB_SEARCH_ERROR",
+          /accept|websocket/i.test(message)
+            ? "Browser Run is still releasing the LinkedIn Live View session. Close the login window, wait a few seconds, and retry."
+            : message,
+          502
+        );
+      }
+      await new Promise((resolve) => setTimeout(resolve, 1_500));
+    }
+  }
+  if (!browser) {
+    throw new ApiError(
+      "JOB_SEARCH_ERROR",
+      lastError instanceof Error
+        ? lastError.message
+        : "Unable to connect to the LinkedIn Browser Run session.",
+      502
+    );
+  }
+  return browser;
+}
+
+function linkedinContext<T>(browser: { contexts(): T[] }) {
+  const context = browser.contexts()[0];
+  if (!context) {
+    throw new ApiError(
+      "JOB_SEARCH_ERROR",
+      "The LinkedIn Browser Run session has no reusable browser context.",
+      409
+    );
+  }
+  return context;
+}
+
+async function waitForNewPage<T extends { url(): string }>(
+  context: { pages(): T[] },
+  existing: Set<T>
+) {
+  for (let attempt = 0; attempt < 12; attempt += 1) {
+    const page = context.pages().find((candidate) => !existing.has(candidate));
+    if (page) return page;
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  return undefined;
+}
+
+/** Resolve the external application control for one authenticated job page. */
+export async function resolveLinkedInApplicationUrl(
+  env: Env,
+  sessionId: string,
+  inputUrl: string
+) {
+  const input = new URL(inputUrl);
+  if (
+    input.protocol !== "https:" ||
+    !(
+      input.hostname === "linkedin.com" ||
+      input.hostname.endsWith(".linkedin.com")
+    ) ||
+    !/^\/jobs\/view\/\d+(?:\/)?$/iu.test(input.pathname)
+  ) {
+    throw new PostingResolutionError(
+      "invalid_url",
+      "A canonical LinkedIn job detail URL is required."
+    );
+  }
+
+  const browser = await connectLinkedInBrowserRun(env, sessionId);
+  try {
+    const context = linkedinContext(browser);
+    const cookies = await context.cookies("https://www.linkedin.com");
+    if (
+      !cookies.some((cookie) =>
+        cookie.domain.toLowerCase().includes("linkedin.com")
+      )
+    ) {
+      throw new ApiError(
+        "JOB_SEARCH_ERROR",
+        "Complete LinkedIn login in the Browser Run Live Session, then retry.",
+        409
+      );
+    }
+
+    const page = await context.newPage();
+    await page.goto(input.toString(), {
+      waitUntil: "domcontentloaded",
+      timeout: 30_000
+    });
+    if (!authenticated(page)) {
+      throw new ApiError(
+        "JOB_SEARCH_ERROR",
+        "Complete LinkedIn login in the Browser Run Live Session, then retry.",
+        409
+      );
+    }
+
+    const applyControl = page
+      .locator(
+        [
+          "a.jobs-apply-button[href]",
+          'a[data-control-name*="apply"][href]',
+          'a[aria-label^="Apply to"][href]',
+          "button.jobs-apply-button",
+          'button[aria-label^="Apply to"]'
+        ].join(",")
+      )
+      .first();
+    await applyControl.waitFor({ state: "visible", timeout: 15_000 });
+    const control = await applyControl.evaluate((element) => ({
+      href:
+        element instanceof HTMLAnchorElement
+          ? element.href
+          : element.getAttribute("data-url") || "",
+      label: [
+        element.getAttribute("aria-label") || "",
+        element.textContent || ""
+      ]
+        .join(" ")
+        .replace(/\s+/g, " ")
+        .trim()
+    }));
+    if (/easy\s+apply/iu.test(control.label)) {
+      throw new PostingResolutionError(
+        "unsupported_ats",
+        "LinkedIn Easy Apply is not supported by this application workflow."
+      );
+    }
+
+    let destination = control.href
+      ? new URL(control.href, page.url()).toString()
+      : undefined;
+    if (!destination) {
+      const existing = new Set(context.pages());
+      await applyControl.click();
+      const openedPage = await waitForNewPage(context, existing);
+      if (openedPage) {
+        await openedPage
+          .waitForLoadState("domcontentloaded", { timeout: 15_000 })
+          .catch(() => undefined);
+        destination = openedPage.url();
+      } else if (page.url() !== input.toString()) {
+        destination = page.url();
+      }
+    }
+    if (!destination) {
+      throw new PostingResolutionError(
+        "unsupported_ats",
+        "LinkedIn did not expose an external application URL."
+      );
+    }
+
+    try {
+      return parseJobPostingUrl(destination).applyUrl;
+    } catch (error) {
+      const destinationUrl = new URL(destination);
+      const isLinkedInRedirect =
+        (destinationUrl.hostname === "linkedin.com" ||
+          destinationUrl.hostname.endsWith(".linkedin.com")) &&
+        /\/jobs\/view\/(?:externalApply|external-apply)\//iu.test(
+          destinationUrl.pathname
+        );
+      if (!isLinkedInRedirect) throw error;
+
+      const redirectPage = await context.newPage();
+      await redirectPage.goto(destination, {
+        waitUntil: "domcontentloaded",
+        timeout: 20_000
+      });
+      return parseJobPostingUrl(redirectPage.url()).applyUrl;
+    }
+  } finally {
+    await browser.close().catch(() => undefined);
+  }
+}
+
 export async function searchLinkedInBrowserRun(
   env: Env,
   input: JobSearchInput
@@ -269,62 +464,11 @@ export async function searchLinkedInBrowserRun(
     );
   }
 
-  const { chromium, endpointURLString, connect } = await browserRuntime();
-  let browser: Awaited<ReturnType<typeof connect>> | undefined;
-  let lastError: unknown;
-  // Live View owns the Browser Run WebSocket while the login window is open.
-  // Wait briefly for that connection to be released before the Worker connects.
-  for (let attempt = 0; attempt < 6; attempt += 1) {
-    try {
-      // connectOverCDP enables the persistent/default context used by the
-      // Browser Run Live View. The plain Workers connect() path can expose
-      // zero contexts, which would hide the Live View's LinkedIn cookies.
-      const endpoint = new URL(endpointURLString(env.BROWSER, { sessionId }));
-      // @cloudflare/playwright uses the browser_session query marker to
-      // distinguish connecting to an existing Browser Run session from
-      // launching a new one. Without it, connectOverCDP() acquires a fresh
-      // browser and cannot see the Live View session's LinkedIn cookies.
-      endpoint.searchParams.set("browser_session", sessionId);
-      browser = await chromium.connectOverCDP(endpoint.toString());
-      break;
-    } catch (error) {
-      lastError = error;
-      const message = error instanceof Error ? error.message : String(error);
-      if (
-        !/accept|websocket|connection|browser/i.test(message) ||
-        attempt === 5
-      )
-        throw new ApiError(
-          "JOB_SEARCH_ERROR",
-          /accept|websocket/i.test(message)
-            ? "Browser Run is still releasing the LinkedIn Live View session. Close the login window, wait a few seconds, and retry."
-            : message,
-          502
-        );
-      await new Promise((resolve) => setTimeout(resolve, 1500));
-    }
-  }
-  if (!browser) {
-    throw new ApiError(
-      "JOB_SEARCH_ERROR",
-      lastError instanceof Error
-        ? lastError.message
-        : "Unable to connect to the LinkedIn Browser Run session.",
-      502
-    );
-  }
+  const browser = await connectLinkedInBrowserRun(env, sessionId);
   try {
     // Reuse the context created for the Browser Run Live View. Creating a new
     // context here would create an isolated profile without LinkedIn cookies.
-    const contexts = browser.contexts();
-    if (contexts.length === 0) {
-      throw new ApiError(
-        "JOB_SEARCH_ERROR",
-        "The LinkedIn Browser Run session has no reusable browser context.",
-        409
-      );
-    }
-    const context = contexts[0];
+    const context = linkedinContext(browser);
     const cookies = await context.cookies("https://www.linkedin.com");
     const linkedinCookies = cookies.filter((cookie) =>
       cookie.domain.toLowerCase().includes("linkedin.com")

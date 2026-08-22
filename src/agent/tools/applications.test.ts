@@ -4,6 +4,7 @@ import {
   createApplicationTools,
   directApplicationSchema,
   hasTrustedDirectApplicationIntent,
+  providerApplicationSchema,
   recommendedApplicationSchema
 } from "./applications";
 
@@ -50,6 +51,21 @@ describe("application tool entry paths", () => {
     expect(
       directApplicationSchema.safeParse({
         jobUrl: "https://evil.lever.co/acme/backend-123/apply"
+      }).success
+    ).toBe(false);
+  });
+
+  it("accepts provider-owned detail URLs and rejects mismatched hosts", () => {
+    expect(
+      providerApplicationSchema.safeParse({
+        source: "linkedin",
+        jobUrl: "https://www.linkedin.com/jobs/view/123456"
+      }).success
+    ).toBe(true);
+    expect(
+      providerApplicationSchema.safeParse({
+        source: "jooble",
+        jobUrl: "https://www.linkedin.com/jobs/view/123456"
       }).success
     ).toBe(false);
   });
@@ -163,5 +179,47 @@ describe("application tool entry paths", () => {
       ok: true,
       data: { started: false }
     });
+  });
+
+  it("starts provider Auto Apply only from the exact rendered-card action", async () => {
+    const jobUrl = "https://jooble.org/jdp/123456";
+    const latestUserText =
+      'Start Auto Apply for this exact jooble job: "Backend Engineer" at "Example". Resolve this provider detail link to its supported official application page and start the shadow-mode draft; otherwise explain the blocker. Job URL: ' +
+      jobUrl;
+    const start = vi.fn(async () => ({
+      runId: crypto.randomUUID(),
+      workflowId: "wf"
+    }));
+    const tools = createApplicationTools(
+      context({
+        latestUserText,
+        startProviderApplicationWorkflow: start
+      })
+    );
+    const result = await tools.startProviderApplicationDraft.execute!(
+      { source: "jooble", jobUrl },
+      { toolCallId: "provider", messages: [] }
+    );
+
+    expect(start).toHaveBeenCalledWith("jooble", jobUrl);
+    expect(result).toMatchObject({ ok: true, data: { started: true } });
+  });
+
+  it("blocks a model-selected provider URL different from the card action", async () => {
+    const start = vi.fn();
+    const tools = createApplicationTools(
+      context({
+        latestUserText:
+          'Start Auto Apply for this exact jooble job: "Role" at "Example". Job URL: https://jooble.org/jdp/one',
+        startProviderApplicationWorkflow: start
+      })
+    );
+    const result = await tools.startProviderApplicationDraft.execute!(
+      { source: "jooble", jobUrl: "https://jooble.org/jdp/two" },
+      { toolCallId: "provider", messages: [] }
+    );
+
+    expect(start).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ ok: true, data: { started: false } });
   });
 });
