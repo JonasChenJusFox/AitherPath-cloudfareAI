@@ -13,16 +13,34 @@ jobs:
     timeout-minutes: 5
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 1
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: 22
           cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            services/linkedin-browser-service/package-lock.json
 
-      - run: npm ci
-      - run: npm run check
-      - run: npm run test:coverage
-      - run: npm run build
+      - name: Install app dependencies
+        run: npm ci
+
+      - name: Install LinkedIn browser service dependencies
+        working-directory: services/linkedin-browser-service
+        run: npm ci
+
+      - name: Check app
+        run: npm run check
+
+      - name: Check LinkedIn browser service
+        working-directory: services/linkedin-browser-service
+        run: npm run check
+
+      - name: Test coverage
+        run: npm run test:coverage
+
+      - name: Build app
+        run: npm run build

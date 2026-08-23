@@ -2,5 +2,6 @@
   "extends": "agents/tsconfig",
   "compilerOptions": {
     // add your overrides here
-  }
+  },
+  "exclude": ["services/linkedin-browser-service"]
 }
