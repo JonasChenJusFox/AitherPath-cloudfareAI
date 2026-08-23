@@ -1125,13 +1125,47 @@ select {
 }
 
 .app-workspace {
+  --desktop-left-sidebar-width: 20rem;
+  --desktop-setup-sidebar-width: clamp(17rem, 24vw, 19rem);
+
   background: var(--ap-background);
 }
 
 .desktop-career-sidebar,
+.desktop-workspace-sidebar,
 .mobile-career-drawer {
   border-color: var(--ap-border);
   background: var(--ap-background);
+}
+
+.desktop-workspace-sidebar {
+  display: none;
+  min-width: 0;
+}
+
+.career-sidebar [hidden] {
+  display: none !important;
+}
+
+.career-sidebar-setup .sidebar-setup-section {
+  max-height: none;
+  flex: 1;
+  border-top: 0;
+  padding-top: 10px;
+}
+
+@media (min-width: 1200px) {
+  .desktop-career-sidebar .sidebar-setup-section {
+    display: none;
+  }
+
+  .desktop-workspace-sidebar {
+    display: flex;
+    width: var(--desktop-setup-sidebar-width);
+    flex: 0 0 var(--desktop-setup-sidebar-width);
+    flex-direction: column;
+    border-left: 1px solid var(--ap-border);
+  }
 }
 
 .mobile-career-header {
@@ -1296,9 +1330,9 @@ select {
 .application-interrupt-panel {
   position: fixed;
   z-index: 45;
-  right: 20px;
-  bottom: 112px;
-  width: min(400px, calc(100vw - 32px));
+  top: 76px;
+  left: 12px;
+  width: min(400px, calc(100vw - 24px));
   overflow: hidden;
   border: 1px solid rgb(37 99 235 / 24%);
   border-radius: 20px;
@@ -1309,7 +1343,26 @@ select {
 }
 
 .application-interrupt-panel.is-collapsed {
-  width: min(320px, calc(100vw - 32px));
+  width: min(320px, calc(100vw - 24px));
+}
+
+@media (min-width: 768px) {
+  .application-interrupt-panel {
+    left: calc(var(--desktop-left-sidebar-width) + 20px);
+    width: min(400px, calc(100vw - var(--desktop-left-sidebar-width) - 40px));
+  }
+}
+
+@media (min-width: 1200px) {
+  .application-interrupt-panel {
+    width: min(
+      400px,
+      calc(
+        100vw - var(--desktop-left-sidebar-width) -
+          var(--desktop-setup-sidebar-width) - 40px
+      )
+    );
+  }
 }
 
 .application-interrupt-header {
@@ -1892,8 +1945,6 @@ select {
 
 @media (max-width: 640px) {
   .application-interrupt-panel {
-    right: 12px;
-    bottom: 94px;
     width: calc(100vw - 24px);
   }
 

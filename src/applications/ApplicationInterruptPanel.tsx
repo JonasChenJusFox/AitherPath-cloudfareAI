@@ -44,6 +44,26 @@ type AiAutoFieldState = {
   message?: string;
 };
 
+export type ApplicationPanelView = "task" | "insights";
+
+export function applicationPanelViewForAvailability(
+  dashboardAvailable: boolean,
+  activeTaskKey: string | null
+): ApplicationPanelView {
+  return dashboardAvailable && !activeTaskKey ? "insights" : "task";
+}
+
+export function applicationTaskAttentionKey(
+  application: {
+    run: { runId: string; status: string };
+    interrupt?: { interruptId: string } | null;
+  } | null
+): string | null {
+  return application
+    ? `${application.run.runId}:${application.run.status}:${application.interrupt?.interruptId || "none"}`
+    : null;
+}
+
 const MAX_AI_AUTO_ANSWER_LENGTH = 1200;
 
 type ApplicationPage = {
@@ -707,9 +727,8 @@ export function ApplicationInterruptPanel({ enabled }: { enabled: boolean }) {
   const [applications, setApplications] = useState<ApplicationDetail[]>([]);
   const [dashboard, setDashboard] =
     useState<ApplicationDashboardSnapshot | null>(null);
-  const [activePanelView, setActivePanelView] = useState<"task" | "insights">(
-    "task"
-  );
+  const [activePanelView, setActivePanelView] =
+    useState<ApplicationPanelView>("task");
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const answersRef = useRef<Record<string, string>>({});
   const aiAssistedFieldIds = useRef<Set<string>>(new Set());
@@ -775,10 +794,15 @@ export function ApplicationInterruptPanel({ enabled }: { enabled: boolean }) {
       applications.find((item) => ACTIVE_STATUSES.has(item.run.status)) || null,
     [applications]
   );
+  const activeTaskKey = applicationTaskAttentionKey(application);
+  const dashboardAvailable = dashboard !== null;
   useEffect(() => {
-    if (!dashboard) setActivePanelView("task");
-    else if (!application) setActivePanelView("insights");
-  }, [application, dashboard]);
+    // Polling replaces the response objects every three seconds. Depend on
+    // stable primitives so a refresh cannot overwrite a user's tab choice.
+    setActivePanelView(
+      applicationPanelViewForAvailability(dashboardAvailable, activeTaskKey)
+    );
+  }, [activeTaskKey, dashboardAvailable]);
   const fields = useMemo(
     () => (application ? latestWaitingFields(application) : []),
     [application]

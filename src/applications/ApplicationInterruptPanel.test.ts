@@ -5,6 +5,8 @@ import {
   ApplicationDashboardView,
   ApplicationInterruptPanel,
   aiAutoRequestBody,
+  applicationPanelViewForAvailability,
+  applicationTaskAttentionKey,
   answerStateWithField,
   canApplyAiAutoAnswer,
   canUseAiAuto,
@@ -318,6 +320,42 @@ describe("final approval generated-answer previews", () => {
 });
 
 describe("application insights dashboard", () => {
+  it("changes the automatic tab only when task availability changes", () => {
+    const firstCheckpoint = applicationTaskAttentionKey({
+      run: { runId: "run-1", status: "waiting_for_answer" },
+      interrupt: { interruptId: "interrupt-1" }
+    });
+    const equivalentPoll = applicationTaskAttentionKey({
+      run: { runId: "run-1", status: "waiting_for_answer" },
+      interrupt: { interruptId: "interrupt-1" }
+    });
+    const nextCheckpoint = applicationTaskAttentionKey({
+      run: { runId: "run-1", status: "waiting_for_retry" },
+      interrupt: { interruptId: "interrupt-2" }
+    });
+
+    expect(equivalentPoll).toBe(firstCheckpoint);
+    expect(nextCheckpoint).not.toBe(firstCheckpoint);
+    expect(applicationPanelViewForAvailability(false, null)).toBe("task");
+    expect(applicationPanelViewForAvailability(true, null)).toBe("insights");
+    expect(applicationPanelViewForAvailability(true, firstCheckpoint)).toBe(
+      "task"
+    );
+
+    // Equivalent polling responses keep the same primitive inputs, so React's
+    // effect does not run again and a manual Task/Insights choice is preserved.
+    expect(applicationPanelViewForAvailability(true, null)).toBe("insights");
+    expect(applicationPanelViewForAvailability(true, equivalentPoll)).toBe(
+      "task"
+    );
+
+    // A new checkpoint in the same run gets a new stable key and brings the
+    // task back into view without reacting to identity-only poll changes.
+    expect(applicationPanelViewForAvailability(true, nextCheckpoint)).toBe(
+      "task"
+    );
+  });
+
   it("formats bounded, compact metrics", () => {
     expect(formatDashboardPercent(0.742)).toBe("74%");
     expect(formatDashboardPercent(12)).toBe("100%");

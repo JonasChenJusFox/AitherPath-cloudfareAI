@@ -1566,6 +1566,7 @@ function Chat({
 }
 
 type SidebarContentProps = {
+  sections?: "all" | "history" | "setup";
   reviews: ChatReview[];
   activeChatId: string;
   gmailStatus: GmailStatus;
@@ -1591,6 +1592,7 @@ type SidebarContentProps = {
 };
 
 export function SidebarContent({
+  sections = "all",
   reviews,
   activeChatId,
   gmailStatus,
@@ -1631,8 +1633,8 @@ export function SidebarContent({
   const resumeStatusIsSuccess = resumeStatus.state === "success";
 
   return (
-    <div className="career-sidebar">
-      <div className="career-sidebar-brand">
+    <div className={`career-sidebar career-sidebar-${sections}`}>
+      <div className="career-sidebar-brand" hidden={sections === "setup"}>
         <span className="career-sidebar-brand-mark" aria-hidden="true">
           <SparkleIcon size={17} weight="fill" />
         </span>
@@ -1645,6 +1647,7 @@ export function SidebarContent({
       <section
         className="sidebar-history-section"
         aria-labelledby={historyHeadingId}
+        hidden={sections === "setup"}
       >
         <div className="sidebar-section-heading">
           <div>
@@ -1675,7 +1678,8 @@ export function SidebarContent({
         <nav className="sidebar-history-list" aria-label="Chat history">
           {reviews.map((review) => {
             const isActive = review.id === activeChatId;
-            const isEditing = review.id === editingChatId;
+            const isEditing =
+              sections !== "setup" && review.id === editingChatId;
 
             return (
               <div
@@ -1771,6 +1775,7 @@ export function SidebarContent({
       <section
         className="sidebar-setup-section"
         aria-labelledby={setupHeadingId}
+        hidden={sections === "history"}
       >
         <div className="sidebar-section-heading sidebar-setup-heading">
           <div>
@@ -2866,6 +2871,37 @@ export default function App() {
           onMessageSent={updateActiveReview}
           onOpenSidebar={() => setMobileSidebarOpen(true)}
         />
+
+        <aside
+          className="desktop-workspace-sidebar"
+          aria-label="Workspace setup"
+        >
+          <SidebarContent
+            sections="setup"
+            reviews={reviews}
+            activeChatId={activeChatId}
+            gmailStatus={gmailStatus}
+            userId={userId}
+            editingChatId={null}
+            editingTitle={editingTitle}
+            editInputRef={editInputRef}
+            setEditingTitle={setEditingTitle}
+            createNewChat={createNewChat}
+            selectChat={selectChat}
+            startEditingReview={startEditingReview}
+            saveEditingReview={saveEditingReview}
+            cancelEditingReview={cancelEditingReview}
+            deleteReview={deleteReview}
+            disconnectGmail={disconnectGmail}
+            loginWithGoogle={() => void loginWithGoogle()}
+            accountSyncState={accountSyncState}
+            accountSyncError={accountSyncError}
+            linkedInStatus={linkedInStatus}
+            connectLinkedIn={connectLinkedIn}
+            uploadResume={uploadResume}
+            resumeStatus={resumeStatus}
+          />
+        </aside>
         <ApplicationInterruptPanel enabled={gmailStatus.connected} />
       </div>
     </Suspense>
