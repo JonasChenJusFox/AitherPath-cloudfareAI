@@ -522,7 +522,7 @@ Available agent tools:
 
 ## Weather and browser-assisted job search
 
-The weather flow is implemented in TypeScript: the agent selects a typed weather tool, executes it, observes the structured result, and continues the response. `src/week1/weather.ts` contains the provider adapter and `src/agent/tools/weather.ts` exposes it to the Agent tool loop.
+The weather flow is implemented in TypeScript: the agent selects a typed weather tool, executes it, observes the structured result, and continues the response. `src/weather/openMeteo.ts` contains the provider adapter and `src/agent/tools/weather.ts` exposes it to the Agent tool loop.
 
 LinkedIn search uses Cloudflare Browser Run with Playwright instead of LinkedIn OAuth. The user manually signs in through a Browser Run Live Session; the Worker never receives a LinkedIn password. Job search continues through Jooble by default, and LinkedIn is queried only when the user explicitly requests the browser-assisted provider.
 

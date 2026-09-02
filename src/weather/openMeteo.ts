@@ -16,6 +16,7 @@ type GeocodeResponse = {
     country?: string;
   }>;
 };
+
 type ForecastResponse = {
   current?: {
     temperature_2m: number;
