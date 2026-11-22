@@ -16,10 +16,7 @@ The assistant uses OpenAI as its primary model provider, with Workers AI availab
 
 ## Deployment URLs
 
-- Agent Worker: `https://workinghelper-agent.jonas-aitherpath.workers.dev`
 - Production domain: `https://aitherpath-workinghelper.com`
-
-The production domain is `aitherpath-workinghelper.com`. The existing `workinghelper-agent` Worker and storage bindings are retained so account chats, resumes, and durable memory stay in the same deployment.
 
 ## Tech Stack
 
