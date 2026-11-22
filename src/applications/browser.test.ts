@@ -231,8 +231,23 @@ describe("application browser safety", () => {
 
   it("allows only the demo, Greenhouse, and Lever HTTPS targets", () => {
     expect(
-      isAllowedApplicationUrl("https://workinghelper.com/demo/application-form")
+      isAllowedApplicationUrl(
+        "https://aitherpath-workinghelper.com/demo/application-form"
+      )
     ).toBe(true);
+    expect(
+      isAllowedApplicationUrl("https://aitherpath-workinghelper.com/other-page")
+    ).toBe(false);
+    expect(
+      isAllowedApplicationUrl(
+        "http://aitherpath-workinghelper.com/demo/application-form"
+      )
+    ).toBe(false);
+    expect(
+      isAllowedApplicationUrl(
+        "https://aitherpath-workinghelper.com:8443/demo/application-form"
+      )
+    ).toBe(false);
     expect(isAllowedApplicationUrl("https://boards.greenhouse.io/acme/1")).toBe(
       true
     );
@@ -250,7 +265,7 @@ describe("application browser safety", () => {
     expect(isAllowedApplicationUrl("https://evil.example/form")).toBe(false);
     expect(
       isAllowedApplicationUrl(
-        "https://workinghelper.com.example/demo/application-form"
+        "https://aitherpath-workinghelper.com.example/demo/application-form"
       )
     ).toBe(false);
     expect(isAllowedApplicationUrl("http://jobs.lever.co/acme/1")).toBe(false);

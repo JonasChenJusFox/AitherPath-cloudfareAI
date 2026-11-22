@@ -1,6 +1,7 @@
 import { AgentWorkflow } from "agents/workflows";
 import type { AgentWorkflowEvent, AgentWorkflowStep } from "agents/workflows";
 import type { ChatAgent } from "../server";
+import { DEMO_APPLICATION_URL } from "../utils/site";
 import { OFFER_DEADLINE_PRESENCE_ANSWER_ID } from "../applications/browser";
 import {
   MAX_APPLICATION_PAGES,
@@ -637,7 +638,7 @@ export class FormFillWorkflow extends AgentWorkflow<
         replaceSession: shouldReplaceBrowserSessionForRetry(
           phase,
           error,
-          input.jobUrl === "https://workinghelper.com/demo/application-form"
+          input.jobUrl === DEMO_APPLICATION_URL
         )
       };
     };

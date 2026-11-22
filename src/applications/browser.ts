@@ -1,4 +1,5 @@
 import { ApiError } from "../utils/api";
+import { PRODUCTION_ORIGIN } from "../utils/site";
 import { retrieveRelevantMemories } from "../agent/memoryRag";
 import { detectHumanChallenge } from "./challenge";
 import {
@@ -230,7 +231,7 @@ export function isAllowedApplicationUrl(value: string) {
     if (url.protocol !== "https:") return false;
     const hostname = url.hostname.toLowerCase();
     if (
-      hostname === "workinghelper.com" &&
+      url.origin === PRODUCTION_ORIGIN &&
       url.pathname === "/demo/application-form"
     ) {
       return true;

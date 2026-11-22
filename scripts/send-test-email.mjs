@@ -1,7 +1,7 @@
 const [to, subject, ...bodyParts] = process.argv.slice(2);
 
 const baseUrl =
-  process.env.WORKINGHELPER_BASE_URL || "https://workinghelper.com";
+  process.env.WORKINGHELPER_BASE_URL || "https://aitherpath-workinghelper.com";
 const cookie = process.env.WORKINGHELPER_COOKIE;
 const body = bodyParts.join(" ");
 
@@ -14,7 +14,7 @@ if (!to || !subject || !body) {
 
 if (!cookie) {
   console.error(
-    "Missing WORKINGHELPER_COOKIE. Connect Gmail in the browser first, then provide the workinghelper.com Cookie header."
+    "Missing WORKINGHELPER_COOKIE. Connect Gmail in the browser first, then provide the aitherpath-workinghelper.com Cookie header."
   );
   process.exit(1);
 }

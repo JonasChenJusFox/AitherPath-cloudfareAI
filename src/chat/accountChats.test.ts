@@ -73,35 +73,35 @@ describe("account chat route protection", () => {
   it("allows same-origin browser routing and rejects cross-origin routing", () => {
     expect(
       isSameOriginAccountChatRequest(
-        new Request("https://workinghelper.com/api/account-chat", {
-          headers: { Origin: "https://workinghelper.com" }
+        new Request("https://aitherpath-workinghelper.com/api/account-chat", {
+          headers: { Origin: "https://aitherpath-workinghelper.com" }
         })
       )
     ).toBe(true);
     expect(
       isSameOriginAccountChatRequest(
-        new Request("https://workinghelper.com/api/account-chat", {
+        new Request("https://aitherpath-workinghelper.com/api/account-chat", {
           headers: { Origin: "https://attacker.example" }
         })
       )
     ).toBe(false);
     expect(
       isSameOriginAccountChatRequest(
-        new Request("https://workinghelper.com/api/account-chat", {
-          headers: { Origin: "http://workinghelper.com" }
+        new Request("https://aitherpath-workinghelper.com/api/account-chat", {
+          headers: { Origin: "http://aitherpath-workinghelper.com" }
         })
       )
     ).toBe(false);
     expect(
       isSameOriginAccountChatRequest(
-        new Request("https://workinghelper.com/api/account-chat", {
-          headers: { Origin: "https://workinghelper.com:8443" }
+        new Request("https://aitherpath-workinghelper.com/api/account-chat", {
+          headers: { Origin: "https://aitherpath-workinghelper.com:8443" }
         })
       )
     ).toBe(false);
     expect(
       isSameOriginAccountChatRequest(
-        new Request("https://workinghelper.com/api/account-chat")
+        new Request("https://aitherpath-workinghelper.com/api/account-chat")
       )
     ).toBe(true);
   });

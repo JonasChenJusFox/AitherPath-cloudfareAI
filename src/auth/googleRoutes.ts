@@ -35,7 +35,8 @@ function getMissingGoogleConfigResponse() {
         "GOOGLE_CLIENT_SECRET",
         "GOOGLE_REDIRECT_URI"
       ],
-      redirectUriExample: "https://workinghelper.com/auth/google/callback"
+      redirectUriExample:
+        "https://aitherpath-workinghelper.com/auth/google/callback"
     },
     { status: 501 }
   );

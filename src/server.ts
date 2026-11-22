@@ -40,6 +40,7 @@ import {
   resumeProfilePostSchema
 } from "./schemas/week3";
 import { ApiError, errorJson, getRequestId, successJson } from "./utils/api";
+import { DEMO_APPLICATION_URL, redirectToCanonicalUrl } from "./utils/site";
 import {
   createAgentModel,
   ModelConfigurationError,
@@ -570,28 +571,6 @@ function preferredTimeZoneFromMemory(memories: MemoryEntry[]) {
   }
 
   return null;
-}
-
-function redirectToCanonicalUrl(request: Request) {
-  const url = new URL(request.url);
-  let shouldRedirect = false;
-  const isLocalhost =
-    url.hostname === "localhost" ||
-    url.hostname === "127.0.0.1" ||
-    url.hostname === "[::1]" ||
-    url.hostname === "::1";
-
-  if (url.protocol === "http:" && !isLocalhost) {
-    url.protocol = "https:";
-    shouldRedirect = true;
-  }
-
-  if (url.hostname === "www.workinghelper.com") {
-    url.hostname = "workinghelper.com";
-    shouldRedirect = true;
-  }
-
-  return shouldRedirect ? Response.redirect(url.toString(), 301) : null;
 }
 
 export class ChatAgent extends AIChatAgent<Env> {
@@ -2380,9 +2359,7 @@ export class ChatAgent extends AIChatAgent<Env> {
   }
 
   private async createDemoApplicationRun() {
-    const existing = this.activeApplicationForUrl(
-      "https://workinghelper.com/demo/application-form"
-    );
+    const existing = this.activeApplicationForUrl(DEMO_APPLICATION_URL);
     if (existing) return existing;
     const ownerId = this.name.replace(/^resume:/, "");
     const runId = crypto.randomUUID();
@@ -2390,7 +2367,7 @@ export class ChatAgent extends AIChatAgent<Env> {
       runId,
       userId: ownerId,
       ownerName: ownerId,
-      jobUrl: "https://workinghelper.com/demo/application-form",
+      jobUrl: DEMO_APPLICATION_URL,
       jobTitle: "Blocked-application takeover lab",
       company: "AitherPath Demo",
       matchScore: 100,
@@ -2408,7 +2385,7 @@ export class ChatAgent extends AIChatAgent<Env> {
     this.ensureWeek3Tables();
     const isDemo =
       params.initiationType === "demo" &&
-      params.jobUrl === "https://workinghelper.com/demo/application-form" &&
+      params.jobUrl === DEMO_APPLICATION_URL &&
       params.company === "AitherPath Demo";
     const expectedOwner = this.name.replace(/^resume:/, "");
     if (params.userId !== expectedOwner || params.ownerName !== expectedOwner) {
@@ -2534,14 +2511,17 @@ export class ChatAgent extends AIChatAgent<Env> {
       this.env.ChatAgent.idFromName(this.applicationStorageName())
     );
     const response = await agent.fetch(
-      new Request("https://workinghelper.com/internal/job-evaluations", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-WorkingHelper-Internal": "applications"
-        },
-        body: JSON.stringify(job)
-      })
+      new Request(
+        "https://aitherpath-workinghelper.com/internal/job-evaluations",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-WorkingHelper-Internal": "applications"
+          },
+          body: JSON.stringify(job)
+        }
+      )
     );
     const payload = await response.json<{
       data?: PersistedJobEvaluation;
@@ -2561,9 +2541,12 @@ export class ChatAgent extends AIChatAgent<Env> {
       this.env.ChatAgent.idFromName(`linkedin:${owner}`)
     );
     const response = await agent.fetch(
-      new Request("https://workinghelper.com/internal/linkedin/session", {
-        headers: { "X-WorkingHelper-Internal": "linkedin" }
-      })
+      new Request(
+        "https://aitherpath-workinghelper.com/internal/linkedin/session",
+        {
+          headers: { "X-WorkingHelper-Internal": "linkedin" }
+        }
+      )
     );
     const payload = await response.json<{
       data?: { sessionId?: string | null };
@@ -2594,14 +2577,17 @@ export class ChatAgent extends AIChatAgent<Env> {
       this.env.ChatAgent.idFromName(this.applicationStorageName())
     );
     const response = await agent.fetch(
-      new Request(`https://workinghelper.com/internal/applications/${path}`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-WorkingHelper-Internal": "applications"
-        },
-        body: JSON.stringify(body)
-      })
+      new Request(
+        `https://aitherpath-workinghelper.com/internal/applications/${path}`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-WorkingHelper-Internal": "applications"
+          },
+          body: JSON.stringify(body)
+        }
+      )
     );
     const payload = await response.json<{
       data?: { run?: ApplicationRun };
@@ -2630,7 +2616,7 @@ export class ChatAgent extends AIChatAgent<Env> {
     if (action === "answers" || action === "approve") {
       const statusResponse = await agent.fetch(
         new Request(
-          `https://workinghelper.com/internal/applications/${encodeURIComponent(runId)}`,
+          `https://aitherpath-workinghelper.com/internal/applications/${encodeURIComponent(runId)}`,
           {
             headers: { "X-WorkingHelper-Internal": "applications" }
           }
@@ -2654,7 +2640,7 @@ export class ChatAgent extends AIChatAgent<Env> {
     }
     const response = await agent.fetch(
       new Request(
-        `https://workinghelper.com/internal/applications/${encodeURIComponent(runId)}${
+        `https://aitherpath-workinghelper.com/internal/applications/${encodeURIComponent(runId)}${
           action ? `/${action}` : ""
         }`,
         {
@@ -3434,9 +3420,12 @@ export class ChatAgent extends AIChatAgent<Env> {
       this.env.ChatAgent.idFromName(`resume:${ownerName}`)
     );
     const response = await agent.fetch(
-      new Request("https://workinghelper.com/internal/week3/resume/profile", {
-        headers: { "X-WorkingHelper-Internal": "week3" }
-      })
+      new Request(
+        "https://aitherpath-workinghelper.com/internal/week3/resume/profile",
+        {
+          headers: { "X-WorkingHelper-Internal": "week3" }
+        }
+      )
     );
     const payload = await response.json<{
       data?: { profile?: ResumeProfile | null };
@@ -3460,14 +3449,17 @@ export class ChatAgent extends AIChatAgent<Env> {
       this.env.ChatAgent.idFromName(`resume:${ownerName}`)
     );
     const response = await agent.fetch(
-      new Request("https://workinghelper.com/internal/week3/resume/profile", {
-        method: "PUT",
-        headers: {
-          "Content-Type": "application/json",
-          "X-WorkingHelper-Internal": "week3"
-        },
-        body: JSON.stringify({ ...profile, sourceName })
-      })
+      new Request(
+        "https://aitherpath-workinghelper.com/internal/week3/resume/profile",
+        {
+          method: "PUT",
+          headers: {
+            "Content-Type": "application/json",
+            "X-WorkingHelper-Internal": "week3"
+          },
+          body: JSON.stringify({ ...profile, sourceName })
+        }
+      )
     );
     const payload = await response.json<{
       data?: { profile?: ResumeProfile };
@@ -3717,7 +3709,7 @@ export class ChatAgent extends AIChatAgent<Env> {
     const agentId = this.env.ChatAgent.idFromName(`memory:${ownerName}`);
     const agent = this.env.ChatAgent.get(agentId);
     const memoryUrl = new URL(
-      "https://workinghelper.com/internal/week3/memory"
+      "https://aitherpath-workinghelper.com/internal/week3/memory"
     );
     if (key) memoryUrl.searchParams.set("key", key);
     const response = await agent.fetch(
@@ -3764,14 +3756,17 @@ export class ChatAgent extends AIChatAgent<Env> {
     const agentId = this.env.ChatAgent.idFromName(`memory:${ownerName}`);
     const agent = this.env.ChatAgent.get(agentId);
     const response = await agent.fetch(
-      new Request("https://workinghelper.com/internal/week3/memory", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-WorkingHelper-Internal": "week3"
-        },
-        body: JSON.stringify({ key, value })
-      })
+      new Request(
+        "https://aitherpath-workinghelper.com/internal/week3/memory",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-WorkingHelper-Internal": "week3"
+          },
+          body: JSON.stringify({ key, value })
+        }
+      )
     );
     const payload = await response.json<{
       data?: MemoryEntry;
@@ -4503,7 +4498,7 @@ If there is no durable profile fact, return an empty memories array.`,
   }
 
   private async getGmailAccessToken() {
-    const request = new Request("https://workinghelper.com", {
+    const request = new Request("https://aitherpath-workinghelper.com", {
       headers: {
         Cookie: this.gmailCookieHeader
       }
@@ -4722,7 +4717,7 @@ If there is no durable profile fact, return an empty memories array.`,
     // A delayed Workflow cannot depend on the browser still being open. Copy
     // the current HttpOnly refresh credential into encrypted Agent storage and
     // verify that a server-side refresh path is available before queueing.
-    const cookieRequest = new Request("https://workinghelper.com", {
+    const cookieRequest = new Request("https://aitherpath-workinghelper.com", {
       headers: { Cookie: this.gmailCookieHeader }
     });
     const cookieRefreshToken = getGoogleRefreshToken(cookieRequest);
@@ -5065,9 +5060,7 @@ If there is no durable profile fact, return an empty memories array.`,
     ownerName: string,
     applicationRun: ApplicationRun | null
   ): Promise<ApplicantProfile> {
-    const isDemo =
-      applicationRun?.jobUrl ===
-      "https://workinghelper.com/demo/application-form";
+    const isDemo = applicationRun?.jobUrl === DEMO_APPLICATION_URL;
     const resume: ResumeProfile | null = isDemo
       ? {
           name: "AitherPath Demo Applicant",
@@ -5127,7 +5120,7 @@ If there is no durable profile fact, return an empty memories array.`,
       this.env.ChatAgent.idFromName(`memory:${ownerName}`)
     );
     const memoryUrl = new URL(
-      "https://workinghelper.com/internal/week3/memory"
+      "https://aitherpath-workinghelper.com/internal/week3/memory"
     );
     for (const key of APPLICANT_PROFILE_MEMORY_KEYS) {
       memoryUrl.searchParams.append("key", key);
@@ -5692,14 +5685,17 @@ export default {
           env.ChatAgent.idFromName(`linkedin:${owner}`)
         );
         const saved = await agent.fetch(
-          new Request("https://workinghelper.com/internal/linkedin/session", {
-            method: "PUT",
-            headers: {
-              "Content-Type": "application/json",
-              "X-WorkingHelper-Internal": "linkedin"
-            },
-            body: JSON.stringify({ sessionId: session.sessionId })
-          })
+          new Request(
+            "https://aitherpath-workinghelper.com/internal/linkedin/session",
+            {
+              method: "PUT",
+              headers: {
+                "Content-Type": "application/json",
+                "X-WorkingHelper-Internal": "linkedin"
+              },
+              body: JSON.stringify({ sessionId: session.sessionId })
+            }
+          )
         );
         if (!saved.ok) {
           throw new ApiError(
@@ -5740,9 +5736,12 @@ export default {
           env.ChatAgent.idFromName(`linkedin:${owner}`)
         );
         const response = await agent.fetch(
-          new Request("https://workinghelper.com/internal/linkedin/session", {
-            headers: { "X-WorkingHelper-Internal": "linkedin" }
-          })
+          new Request(
+            "https://aitherpath-workinghelper.com/internal/linkedin/session",
+            {
+              headers: { "X-WorkingHelper-Internal": "linkedin" }
+            }
+          )
         );
         const payload = await response.json<{
           data?: { sessionId?: string | null };
@@ -5767,10 +5766,13 @@ export default {
             env.ChatAgent.idFromName(`linkedin:${owner}`)
           );
           await agent.fetch(
-            new Request("https://workinghelper.com/internal/linkedin/session", {
-              method: "DELETE",
-              headers: { "X-WorkingHelper-Internal": "linkedin" }
-            })
+            new Request(
+              "https://aitherpath-workinghelper.com/internal/linkedin/session",
+              {
+                method: "DELETE",
+                headers: { "X-WorkingHelper-Internal": "linkedin" }
+              }
+            )
           );
           return successJson({
             sessionId: null,

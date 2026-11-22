@@ -67,21 +67,31 @@ describe("legacy chat manifest validation", () => {
   it("requires an explicit exact Origin for migration POST requests", () => {
     expect(
       isStrictSameOriginRequest(
-        new Request("https://workinghelper.com/api/chat-migration/prepare", {
-          headers: { Origin: "https://workinghelper.com" }
-        })
+        new Request(
+          "https://aitherpath-workinghelper.com/api/chat-migration/prepare",
+          {
+            headers: { Origin: "https://aitherpath-workinghelper.com" }
+          }
+        )
       )
     ).toBe(true);
     expect(
       isStrictSameOriginRequest(
-        new Request("https://workinghelper.com/api/chat-migration/prepare")
+        new Request(
+          "https://aitherpath-workinghelper.com/api/chat-migration/prepare"
+        )
       )
     ).toBe(false);
     expect(
       isStrictSameOriginRequest(
-        new Request("https://workinghelper.com/api/chat-migration/prepare", {
-          headers: { Origin: "https://workinghelper.com.attacker.example" }
-        })
+        new Request(
+          "https://aitherpath-workinghelper.com/api/chat-migration/prepare",
+          {
+            headers: {
+              Origin: "https://aitherpath-workinghelper.com.attacker.example"
+            }
+          }
+        )
       )
     ).toBe(false);
   });
@@ -155,27 +165,33 @@ describe("legacy chat manifest validation", () => {
   it("enforces both declared and actual UTF-8 request size", async () => {
     await expectApiError(
       parseLegacyChatManifestRequest(
-        new Request("https://workinghelper.com/api/chat-migration/prepare", {
-          method: "POST",
-          headers: {
-            "Content-Length": String(
-              LEGACY_CHAT_MIGRATION_MAX_MANIFEST_BYTES + 1
-            )
-          },
-          body: "{}"
-        })
+        new Request(
+          "https://aitherpath-workinghelper.com/api/chat-migration/prepare",
+          {
+            method: "POST",
+            headers: {
+              "Content-Length": String(
+                LEGACY_CHAT_MIGRATION_MAX_MANIFEST_BYTES + 1
+              )
+            },
+            body: "{}"
+          }
+        )
       ),
       "VALIDATION_ERROR",
       413
     );
     await expectApiError(
       parseLegacyChatManifestRequest(
-        new Request("https://workinghelper.com/api/chat-migration/prepare", {
-          method: "POST",
-          body: `{"padding":"${"界".repeat(
-            LEGACY_CHAT_MIGRATION_MAX_MANIFEST_BYTES
-          )}"}`
-        })
+        new Request(
+          "https://aitherpath-workinghelper.com/api/chat-migration/prepare",
+          {
+            method: "POST",
+            body: `{"padding":"${"界".repeat(
+              LEGACY_CHAT_MIGRATION_MAX_MANIFEST_BYTES
+            )}"}`
+          }
+        )
       ),
       "VALIDATION_ERROR",
       413
@@ -271,7 +287,7 @@ describe("legacy chat migration tickets", () => {
     expect(clearLegacyChatMigrationCookie()).toContain("Max-Age=0");
     expect(
       getLegacyChatMigrationTicket(
-        new Request("https://workinghelper.com", {
+        new Request("https://aitherpath-workinghelper.com", {
           headers: { Cookie: `other=value; ${cookie}` }
         })
       )

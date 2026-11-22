@@ -30,7 +30,7 @@ function testEnv() {
 }
 
 function request(path: string, init?: RequestInit) {
-  return new Request(`https://workinghelper.com${path}`, init);
+  return new Request(`https://aitherpath-workinghelper.com${path}`, init);
 }
 
 describe("public application routes", () => {
@@ -53,7 +53,7 @@ describe("public application routes", () => {
       const response = await handleApplicationRoutes(
         request(`/api/applications/${kind}`, {
           method: "POST",
-          headers: { Origin: "https://workinghelper.com" }
+          headers: { Origin: "https://aitherpath-workinghelper.com" }
         }),
         env
       );
@@ -91,7 +91,7 @@ describe("public application routes", () => {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          Origin: "https://workinghelper.com"
+          Origin: "https://aitherpath-workinghelper.com"
         },
         body: JSON.stringify({
           jobUrl: "https://jobs.lever.co/acme/backend/apply",
@@ -118,7 +118,7 @@ describe("public application routes", () => {
     await handleApplicationRoutes(
       request("/api/applications/demo", {
         method: "POST",
-        headers: { Origin: "https://workinghelper.com" }
+        headers: { Origin: "https://aitherpath-workinghelper.com" }
       }),
       demo.env
     );
@@ -131,7 +131,7 @@ describe("public application routes", () => {
     await handleApplicationRoutes(
       request("/api/applications/run%20id/retry", {
         method: "POST",
-        headers: { Origin: "https://workinghelper.com" }
+        headers: { Origin: "https://aitherpath-workinghelper.com" }
       }),
       action.env
     );
@@ -147,7 +147,7 @@ describe("public application routes", () => {
       request("/api/applications/run-id/answer-draft", {
         method: "POST",
         headers: {
-          Origin: "https://workinghelper.com"
+          Origin: "https://aitherpath-workinghelper.com"
         }
       }),
       env
@@ -182,7 +182,7 @@ describe("public application routes", () => {
     const response = await handleApplicationRoutes(
       request("/api/applications/known-run/retry", {
         method: "POST",
-        headers: { Origin: "https://workinghelper.com" }
+        headers: { Origin: "https://aitherpath-workinghelper.com" }
       }),
       env
     );

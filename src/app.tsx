@@ -2087,7 +2087,7 @@ export default function App() {
       }
       if (!liveViewWindow) {
         throw new Error(
-          "The LinkedIn login window was blocked. Allow pop-ups for workinghelper.com and try again."
+          "The LinkedIn login window was blocked. Allow pop-ups for aitherpath-workinghelper.com and try again."
         );
       }
       if (liveViewWindow)

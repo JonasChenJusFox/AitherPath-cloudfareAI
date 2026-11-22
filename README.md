@@ -17,9 +17,9 @@ The assistant uses OpenAI as its primary model provider, with Workers AI availab
 ## Deployment URLs
 
 - Agent Worker: `https://workinghelper-agent.jonas-aitherpath.workers.dev`
-- Production domain: `https://workinghelper.com`
+- Production domain: `https://aitherpath-workinghelper.com`
 
-The repository, Worker name, and production domain intentionally keep their existing technical identifiers. AitherPath AI Assistant Agent is the user-facing product name.
+The production domain is `aitherpath-workinghelper.com`. The existing `workinghelper-agent` Worker and storage bindings are retained so account chats, resumes, and durable memory stay in the same deployment.
 
 ## Tech Stack
 
@@ -269,7 +269,7 @@ npx wrangler secret put GOOGLE_REDIRECT_URI
 For production, `GOOGLE_REDIRECT_URI` should be:
 
 ```text
-https://workinghelper.com/auth/google/callback
+https://aitherpath-workinghelper.com/auth/google/callback
 ```
 
 Expected Google secret shapes:
@@ -277,7 +277,7 @@ Expected Google secret shapes:
 ```text
 GOOGLE_CLIENT_ID=...apps.googleusercontent.com
 GOOGLE_CLIENT_SECRET=your_google_oauth_client_secret
-GOOGLE_REDIRECT_URI=https://workinghelper.com/auth/google/callback
+GOOGLE_REDIRECT_URI=https://aitherpath-workinghelper.com/auth/google/callback
 ```
 
 Do not commit `.dev.vars`, `.env`, or API keys.
@@ -304,7 +304,7 @@ Google Cloud Console
 → Add test user
 → Create OAuth Client ID
 → Application type: Web application
-→ Add redirect URI: https://workinghelper.com/auth/google/callback
+→ Add redirect URI: https://aitherpath-workinghelper.com/auth/google/callback
 ```
 
 Required OAuth scopes:
@@ -402,10 +402,10 @@ These endpoints are directly callable and require a connected Google session:
 Example Calendar requests:
 
 ```bash
-curl "https://workinghelper.com/api/calendar/today?timeZone=America/New_York&maxResults=10" \
+curl "https://aitherpath-workinghelper.com/api/calendar/today?timeZone=America/New_York&maxResults=10" \
   -H "Cookie: paste_browser_cookie_header_here"
 
-curl -X POST https://workinghelper.com/api/calendar/events \
+curl -X POST https://aitherpath-workinghelper.com/api/calendar/events \
   -H "Content-Type: application/json" \
   -H "Cookie: paste_browser_cookie_header_here" \
   -d '{
@@ -422,15 +422,15 @@ curl -X POST https://workinghelper.com/api/calendar/events \
 Example Contacts and memory requests:
 
 ```bash
-curl "https://workinghelper.com/api/contacts/search?q=Jonas&pageSize=10" \
+curl "https://aitherpath-workinghelper.com/api/contacts/search?q=Jonas&pageSize=10" \
   -H "Cookie: paste_browser_cookie_header_here"
 
-curl -X PATCH https://workinghelper.com/api/preferences \
+curl -X PATCH https://aitherpath-workinghelper.com/api/preferences \
   -H "Content-Type: application/json" \
   -H "Cookie: paste_browser_cookie_header_here" \
   -d '{"timeZone":"America/New_York","defaultMeetingDurationMinutes":30}'
 
-curl -X POST https://workinghelper.com/api/memory \
+curl -X POST https://aitherpath-workinghelper.com/api/memory \
   -H "Content-Type: application/json" \
   -H "Cookie: paste_browser_cookie_header_here" \
   -d '{"key":"job_search_goal","value":"Frontend roles in New York"}'
@@ -476,19 +476,22 @@ The deployed Worker uses:
 
 ## Custom Domain
 
-The production domain remains attached to the existing `workinghelper-agent` Worker:
+`wrangler.jsonc` declares `aitherpath-workinghelper.com` and `www.aitherpath-workinghelper.com` as custom domains on the existing `workinghelper-agent` Worker. The old `workinghelper.com` domain remains attached to redirect visitors to the new HTTPS domain, preserving the path and query string. The `workers.dev` URL remains available.
 
-```text
-Cloudflare Dashboard
-→ Workers & Pages
-→ workinghelper-agent
-→ Settings
-→ Domains & Routes
-→ Add Custom Domain
-→ workinghelper.com
+Complete the domain migration in this order:
+
+1. Add `aitherpath-workinghelper.com` to the same Cloudflare account as the Worker. If the registrar is elsewhere, change its nameservers to the values assigned to this zone in Cloudflare and wait for the zone to become **Active**.
+2. In Google Cloud Console, open the existing web OAuth client. Add `https://aitherpath-workinghelper.com/auth/google/callback` to **Authorized redirect URIs**. Update the consent screen's authorized domain and application URLs to `aitherpath-workinghelper.com`; if JavaScript origins are configured, add `https://aitherpath-workinghelper.com` there too.
+3. Set the Worker's production callback and deploy:
+
+```bash
+printf '%s' 'https://aitherpath-workinghelper.com/auth/google/callback' | npx wrangler secret put GOOGLE_REDIRECT_URI
+npm run deploy
 ```
 
-No Worker or domain migration is required for this product rebrand.
+Wrangler creates the custom-domain DNS records and certificates. If a conflicting DNS record already exists, review it before replacing it. Verify the homepage, the `www` and old-domain redirects, and Google login after deployment.
+
+Users must sign in again on the new domain because browser cookies and local storage do not transfer between domains. Account-backed chats and memory remain associated with the same Google account. Anonymous chats and unimported legacy browser-local chat directories remain in the original browser storage; import legacy chats from the old domain before switching. Keep the local-development callback in `.dev.vars` as `http://localhost:5173/auth/google/callback`.
 
 ## Key Files
 
